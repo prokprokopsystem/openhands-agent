@@ -169,14 +169,18 @@ def stage1_fragments(query: str, working_dir: str | None, session_id: str | None
         body = " ".join((hit.get("memory") or "").split())
         if not body:
             continue
+        label = meta.get("project_id") or project_id
+        # Ownership comes from project_id, not project_path: facts written
+        # before 6 December carry no path but do belong to their project.
+        is_general = label == general
         cls = s1.classify_fact(hit, info)
-        if not meta.get("project_path"):
+        if is_general:
             # The general bucket is not covered by any project's document.
             cls = {**cls, "state": "unconfirmed", "reason": "general_fact", "doc_statuses": {}}
         entries.append(
             {
-                "project_id": meta.get("project_id") or project_id,
-                "general": not meta.get("project_path"),
+                "project_id": label,
+                "general": is_general,
                 "meta": meta,
                 "body": body,
                 "score": float(hit.get("score") or 0.0),
@@ -239,12 +243,19 @@ def stage1_fragments(query: str, working_dir: str | None, session_id: str | None
             lines.append(f"  {'AB'[index]}: {short(entry['body'], 200)}")
         out.append("\n".join(lines))
 
-    for entry in history[: int(cfg.get("recall_history_items", STAGE1_HISTORY_ITEMS))]:
-        if entry["cls"]["reason"]:
-            out.append(
-                f"- история ({entry['project_id']}): {entry['cls']['reason']}; "
-                "старая запись сохранена в Mem0 и не подаётся как действующая"
-            )
+    seen_history: set[tuple[str, str]] = set()
+    for entry in history:
+        reason = entry["cls"]["reason"]
+        key = (entry["project_id"], reason)
+        if not reason or key in seen_history:
+            continue
+        seen_history.add(key)
+        out.append(
+            f"- история ({entry['project_id']}): {reason}; "
+            "старая запись сохранена в Mem0 и не подаётся как действующая"
+        )
+        if len(seen_history) >= int(cfg.get("recall_history_items", STAGE1_HISTORY_ITEMS)):
+            break
     return out
 
 

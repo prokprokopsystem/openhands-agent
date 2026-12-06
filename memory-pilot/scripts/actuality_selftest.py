@@ -138,6 +138,8 @@ os.environ.update(env())
 
 import stage1_common as s1  # noqa: E402
 
+LEGACY_FACT = "Принятое решение K1: катушка пускателя питается от выхода Q0.1, старая запись без project_path."
+
 FACTS = [
     ("Принятое решение K1: насос P1 питается от выхода Q0.1 через реле K7.", {}),
     ("Принятое решение K2: насос P1 питается от реле K9 без пускателя.", {}),
@@ -166,6 +168,23 @@ def write_facts() -> None:
         }
         meta.update(extra)
         mem.add([{"role": "user", "content": text}], agent_id=AGENT_ID, metadata=meta, infer=False)
+    # A fact written before 6 December has project_id but no project_path; it
+    # still belongs to the project and must be judged by the project document.
+    mem.add(
+        [{"role": "user", "content": LEGACY_FACT}],
+        agent_id=AGENT_ID,
+        metadata={
+            "project_id": "ACT-TEST",
+            "scope": "project",
+            "project_path": "",
+            "observation_date": "2026-12-05",
+            "source": f"conversation:{CONV_ID}",
+            "source_conversation": CONV_ID,
+            "batch_id": "actuality-legacy",
+            "stage": "stage1-auto",
+        },
+        infer=False,
+    )
     mem = None
     s1.release_store()
 
@@ -328,6 +347,11 @@ def test_conflict_and_dedup(context: str) -> None:
         str([line[:120] for line in context.splitlines() if "ПРОТИВОРЕЧИЕ" in line]),
     )
     check(
+        "T4c recall: legacy fact without project_path is judged by the project document",
+        "катушка пускателя питается" in context and "общий факт, вне проекта" not in context.split("катушка пускателя")[1][:200],
+        str([line[:110] for line in context.splitlines() if "противоречат" not in line][:3]),
+    )
+    check(
         "T4b recall: duplicate wording is never shown twice",
         context.count("калибровка выполнена") <= 1 and context.count("калибровка проведена") <= 1,
         f"выполнена={context.count('калибровка выполнена')} проведена={context.count('калибровка проведена')}",
@@ -354,7 +378,7 @@ def test_health() -> None:
     store = data.get("store") or {}
     check(
         "T6a health: fact count reported",
-        facts.get("ok") and facts.get("facts_total") == len(FACTS),
+        facts.get("ok") and facts.get("facts_total") == len(FACTS) + 1,
         f"facts_total={facts.get('facts_total')} by_project={facts.get('by_project')}",
     )
     check(
@@ -397,7 +421,7 @@ def main() -> int:
     before = mem.vector_store.client.count(COLLECTION, exact=True).count
     mem = None
     s1.release_store()
-    check("T0 setup: all test facts written", before == len(FACTS), f"count={before}")
+    check("T0 setup: all test facts written", before == len(FACTS) + 1, f"count={before}")
 
     context = recall("насос P1, датчик LS1 и автоматическая запись фактов в память")
     if context.startswith("__"):
