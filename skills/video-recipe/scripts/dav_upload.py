@@ -17,6 +17,7 @@ import json
 import re
 import shlex
 import subprocess
+import urllib.parse
 import sys
 from pathlib import Path
 
@@ -84,7 +85,18 @@ def main() -> int:
     parser.add_argument("--src", required=True, help="каталог рецепта или отдельный файл")
     parser.add_argument("--name", required=True, help="имя папки внутри «00 — На разбор»")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--check", action="store_true",
+                        help="только проверить, есть ли папка с видео; 0 — есть, 3 — нет")
     args = parser.parse_args()
+
+    if args.check:
+        url = (f"{DAV_BASE}/{RECIPES_ROOT}/{urllib.parse.quote(args.name, safe='')}"
+               "/video.mp4")
+        code, size = head_size(url)
+        exists = code == "200"
+        print(json.dumps({"exists": exists, "code": code, "size": size},
+                         ensure_ascii=False))
+        return 0 if exists else (3 if code in {"404", "403"} else 1)
 
     src = Path(args.src)
     if not src.exists():
@@ -97,7 +109,8 @@ def main() -> int:
         print(json.dumps({"error": "нечего загружать"}, ensure_ascii=False))
         return 1
 
-    folder_url = f"{DAV_BASE}/{RECIPES_ROOT}/{args.name}"
+    encoded_name = urllib.parse.quote(args.name, safe="")
+    folder_url = f"{DAV_BASE}/{RECIPES_ROOT}/{encoded_name}"
     report: dict = {"folder": args.name, "folder_url": folder_url,
                     "uploaded": [], "exists": [], "failed": []}
 
@@ -125,12 +138,12 @@ def main() -> int:
                    for path in files} - {"."})
     report["dirs"] = {}
     for node in sorted(dirs, key=lambda item: item.count("/")):
-        report["dirs"][node] = mkcol(f"{folder_url}/{node}/")
+        report["dirs"][node] = mkcol(f"{folder_url}/{urllib.parse.quote(node, safe='/')}/")
 
     overall = 0
     for path in files:
         relative = path.relative_to(base).as_posix() if src.is_dir() else path.name
-        target = f"{folder_url}/{relative}"
+        target = f"{folder_url}/{urllib.parse.quote(relative, safe='/')}"
         expected = path.stat().st_size
         if args.dry_run:
             report["uploaded"].append({"file": relative, "code": "dry-run", "bytes": expected})
