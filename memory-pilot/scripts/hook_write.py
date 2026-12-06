@@ -173,14 +173,20 @@ def process_conversation(conv_hex: str, cfg: dict[str, Any], cache: dict[str, An
                 )
                 outcome["status"] = "written"
         except Exception as exc:
-            outcome["status"] = "failed"
-            outcome["error"] = f"{type(exc).__name__}: {exc}"
-            s1.log(HOOK, f"{conv_hex}: batch {batch_id} failed, {len(batch)} turns kept: {outcome['error']}")
+            reason = s1.extraction_failure(exc)
+            outcome["status"] = "extraction_incomplete" if reason else "failed"
+            outcome["error"] = reason or f"{type(exc).__name__}: {exc}"
+            s1.log(
+                HOOK,
+                f"{conv_hex}: batch {batch_id} {outcome['status']}, "
+                f"{len(batch)} turns kept: {outcome['error']}",
+            )
             state = s1.read_state(conv_hex)
             state["failures"] = int(state.get("failures", 0)) + 1
             state["last_failure"] = outcome["error"]
             state["last_failure_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             s1.write_state(conv_hex, state)
+            s1.audit({**outcome, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
             return outcome
 
         facts = [
@@ -272,6 +278,19 @@ def main() -> int:
                     continue
                 if outcome.get("status") in ("written", "already_written"):
                     done += 1
+            health = s1.last_fact_write(cfg)
+            s1.log(
+                HOOK,
+                "health: last automatic fact write {at} ({age} days ago){warn}".format(
+                    at=health["last_fact_at"] or "never",
+                    age=health["age_days"] if health["age_days"] is not None else "?",
+                    warn=(
+                        f", STALE (limit {health['max_age_days']:g} days)"
+                        if health["stale"]
+                        else ""
+                    ),
+                ),
+            )
             s1.release_store(cache)
     except Exception as exc:
         s1.log(HOOK, f"fatal: {type(exc).__name__}: {exc}")

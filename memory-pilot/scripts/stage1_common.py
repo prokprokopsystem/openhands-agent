@@ -436,6 +436,61 @@ def deepseek_credentials() -> tuple[str, str, str]:
     return key, profile["base_url"], profile["model"].split("/")[-1]
 
 
+class ExtractionIncomplete(RuntimeError):
+    """The model produced no usable extraction (truncated or empty answer)."""
+
+
+class _GuardedCompletions:
+    """Turn a truncated or empty completion into an error instead of "no facts".
+
+    mem0 parses only ``message.content`` and treats an empty string as "nothing to
+    remember", so a reasoning-model budget overrun used to look like a successful
+    batch. Wrapping the client keeps that decision inside mem0 untouched while
+    making the failure visible to the caller.
+    """
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def create(self, *args, **kwargs):
+        response = self._inner.create(*args, **kwargs)
+        for choice in getattr(response, "choices", []):
+            finish = getattr(choice, "finish_reason", None)
+            if finish == "length":
+                raise ExtractionIncomplete(
+                    "LLM output truncated before the answer (finish_reason=length)"
+                )
+            content = getattr(getattr(choice, "message", None), "content", None)
+            if not (content or "").strip():
+                raise ExtractionIncomplete("LLM returned empty content")
+        return response
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def guard_extraction(mem):
+    """Wrap the mem0 LLM client so truncated extractions raise."""
+    try:
+        chat = mem.llm.client.chat
+        chat.completions = _GuardedCompletions(chat.completions)
+    except Exception as exc:  # never break the write path on a guard failure
+        log("write", f"extraction guard not installed: {type(exc).__name__}: {exc}")
+    return mem
+
+
+def extraction_failure(exc: BaseException) -> str | None:
+    """Return the guard's reason if this exception (or its cause) is ours."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        if isinstance(current, ExtractionIncomplete):
+            return str(current)
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return None
+
+
 def build_memory(cfg: dict[str, Any], *, with_llm: bool = True):
     """Open the stage-1 store. The LLM is only configured for infer=True calls."""
     os.environ.setdefault("MEM0_TELEMETRY", "False")
@@ -456,10 +511,12 @@ def build_memory(cfg: dict[str, Any], *, with_llm: bool = True):
             "model": model,
             "deepseek_base_url": base_url,
             "temperature": 0.1,
-            "max_tokens": 2000,
+            # mem0 2.2.1 sends a ~34k-char extraction prompt; a reasoning model
+            # spends the whole budget on reasoning_content at 2000 tokens.
+            "max_tokens": int(cfg.get("extract_max_tokens", 8000)),
         },
     )
-    return Memory(
+    mem = Memory(
         config=MemoryConfig(
             vector_store=VectorStoreConfig(
                 provider="qdrant",
@@ -479,6 +536,9 @@ def build_memory(cfg: dict[str, Any], *, with_llm: bool = True):
             custom_instructions=cfg.get("custom_instructions"),
         )
     )
+    if with_llm:
+        guard_extraction(mem)
+    return mem
 
 
 def release_store(cache: dict[str, Any] | None = None) -> None:
@@ -486,6 +546,57 @@ def release_store(cache: dict[str, Any] | None = None) -> None:
     if cache is not None:
         cache.clear()
     gc.collect()
+
+
+# ---------------------------------------------------------------- health ----
+
+def last_fact_write(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Newest automatic batch that produced a fact, from the write audit.
+
+    Read-only: the audit log is authoritative for *automatic* writes, because the
+    mem0 history DB also holds manual and test records that never came from a
+    conversation hook.
+    """
+    path = Path(cfg.get("audit_log") or AUDIT_LOG)
+    newest: dict[str, Any] | None = None
+    try:
+        with path.open(encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    entry = json.loads(line)
+                except Exception:
+                    continue
+                if entry.get("status") not in ("written", "already_written"):
+                    continue
+                if int(entry.get("facts") or 0) <= 0:
+                    continue
+                if newest is None or str(entry.get("at") or "") > str(newest.get("at") or ""):
+                    newest = entry
+    except FileNotFoundError:
+        pass
+    except Exception as exc:
+        log("health", f"{path}: unreadable: {type(exc).__name__}: {exc}")
+
+    result: dict[str, Any] = {
+        "audit": str(path),
+        "last_fact_at": (newest or {}).get("at"),
+        "last_fact_batch": (newest or {}).get("batch_id"),
+        "last_fact_conversation": (newest or {}).get("conversation"),
+        "last_fact_count": (newest or {}).get("facts"),
+    }
+    stamp = result["last_fact_at"]
+    if stamp:
+        try:
+            then = time.mktime(time.strptime(stamp[:19], "%Y-%m-%dT%H:%M:%S"))
+            result["age_days"] = round((time.time() - then) / 86400, 1)
+        except Exception:
+            result["age_days"] = None
+    else:
+        result["age_days"] = None
+    limit = float(cfg.get("health_max_age_days", 7))
+    result["max_age_days"] = limit
+    result["stale"] = result["age_days"] is None or result["age_days"] > limit
+    return result
 
 
 # ---------------------------------------------------------- canonical doc ----
