@@ -20,7 +20,7 @@
 | Mem0 OSS | 2.2.1 (в отдельном venv) |
 | Эмбеддинги | fastembed 0.9.1, `paraphrase-multilingual-MiniLM-L12-v2`, локальный ONNX |
 | Хранилище | embedded Qdrant (файловый, без сервера) |
-| LLM | DeepSeek, но **не вызывается** (`infer=False`) |
+| LLM | DeepSeek. В M2 не вызывается (`infer=False`); в M3 извлечение фактов идёт с `infer=True`, `extract_max_tokens: 8000` |
 | Телеметрия | `MEM0_TELEMETRY=False` до первого запуска |
 
 ## Воспроизведение
@@ -71,7 +71,29 @@ cp <repo>/memory-pilot/scripts/*.py scripts/
 ```bash
 ./venv/bin/python scripts/write_selftest.py    # offline: 37 проверок
 ./venv/bin/python scripts/live_e2e.py state    # очередь, аудит записи, документ
+./venv/bin/python scripts/memory_health.py     # дата последней успешной записи
 ```
+
+### Настройки записи и отказоустойчивость
+
+| Ключ `stage1/config.json` | Значение | Смысл |
+|---|---|---|
+| `extract_max_tokens` | `8000` | бюджет ответа модели на извлечение фактов; при 2000 reasoning-модель усекала ответ |
+| `max_messages_per_batch` | `8` | сколько реплик уходит в один вызов `add(infer=True)` |
+| `max_batches_per_run` | `3` | сколько разговоров обрабатывает один запуск хука |
+| `health_max_age_days` | `7` | порог устаревания для `memory_health.py` |
+
+Извлечение, которое модель не довела до конца (`finish_reason=length`) или вернула
+пустым, поднимает `ExtractionIncomplete`. Такой батч получает статус
+`extraction_incomplete` в `stage1/writes.jsonl`, **остаётся в очереди** и
+повторяется на следующем событии; успешным он не считается. Ошибка видна в
+`logs/stage1_write.log` и в строке `health:` того же лога.
+
+`memory_health.py` читает аудит `stage1/writes.jsonl` (только автоматические
+записи) и печатает дату последней успешной записи фактов. Код возврата 1 означает,
+что записей не было дольше `health_max_age_days`: это сигнал для cron или проверки
+вручную. `--json` даёт машинный формат, `--max-age-days N` переопределяет порог на
+один запуск.
 
 Порядок и замеры — в разделах «Автоматическая запись, этап 1» и «Глобальный
 режим: память пишется во всех чатах агента» документа пилота.
