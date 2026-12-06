@@ -26,7 +26,9 @@ import time
 from pathlib import Path
 from typing import Any
 
-ROOT = Path("/projects/memory-pilot")
+# Test harnesses point this at a temporary tree so the live store, queue and
+# logs are never touched by an offline run.
+ROOT = Path(os.environ.get("MEMORY_STAGE1_ROOT", "/projects/memory-pilot"))
 STAGE1 = ROOT / "stage1"
 CONFIG_PATH = Path(os.environ.get("MEMORY_STAGE1_CONFIG", STAGE1 / "config.json"))
 # Queue/state/audit always live next to the active config, so a test config in a
@@ -503,11 +505,16 @@ def build_memory(cfg: dict[str, Any], *, with_llm: bool = True):
     from mem0.vector_stores.configs import VectorStoreConfig
 
     store = Path(cfg.get("store", STAGE1 / "store"))
-    key, base_url, model = deepseek_credentials()
+    if with_llm:
+        key, base_url, model = deepseek_credentials()
+    else:
+        # Read-only paths (recall, health) must not need the encrypted profile
+        # or OH_SECRET_KEY at all.
+        key, base_url, model = "STAGE1-READ-ONLY", "", "deepseek-chat"
     llm = LlmConfig(
         provider="deepseek",
         config={
-            "api_key": key if with_llm else "STAGE1-READ-ONLY",
+            "api_key": key,
             "model": model,
             "deepseek_base_url": base_url,
             "temperature": 0.1,
@@ -629,9 +636,13 @@ def doc_facts(path: str | None) -> dict[str, Any]:
     return info
 
 
+def decision_ids(text: str) -> list[str]:
+    return sorted({re.sub(r"\s+", "", m).replace("К", "K") for m in DECISION_RE.findall(text or "")})
+
+
 def verify_against_doc(info: dict[str, Any], fact_text: str) -> dict[str, Any]:
     """A decision is doc-confirmed only if the doc names it and dates itself."""
-    ids = sorted({re.sub(r"\s+", "", m).replace("К", "K") for m in DECISION_RE.findall(fact_text)})
+    ids = decision_ids(fact_text)
     if not info.get("ok"):
         return {"doc_confirmed": False, "doc_reason": info.get("reason", "doc_unavailable")}
     if not info.get("date"):
@@ -646,4 +657,303 @@ def verify_against_doc(info: dict[str, Any], fact_text: str) -> dict[str, Any]:
         "doc_reason": "listed_in_doc",
         "doc_ref": f"{info['path']} · дата {info['date']} · sha256 {info['sha256']}",
         "doc_statuses": {i: info["decisions"][i] for i in ids},
+    }
+
+
+# ------------------------------------------------------------- actuality ----
+
+# Only the document's own wording decides whether a decision is still in force.
+# A fact's text is never used for that: "отвергнутый вариант" is a record of a
+# rejected alternative, not a cancellation of the decision it mentions.
+CANCELLED_STATUS_RE = re.compile(
+    r"отмен|не\s+действ|устарел|заменен|заменён|снят|прекращ|неактуал|не\s+применя",
+    re.IGNORECASE,
+)
+ACTIVE_STATUS_RE = re.compile(r"действ|принят|утвержд|актуал|одобрен|в\s+силе", re.IGNORECASE)
+
+# Negation words are dropped before comparing two statements: "X работает" and
+# "X не работает" then differ only by these tokens, which is a contradiction,
+# while both keep the same subject and predicate.
+NEGATION_TOKENS = {"не", "нет", "нельзя", "никогда", "отсутствует"}
+TOKEN_RE = re.compile(r"[0-9a-zA-Zа-яА-ЯёЁ_\-]+")
+SIMILARITY_MIN_TOKENS = 4
+
+
+def status_polarity(status: str | None) -> str:
+    value = status or ""
+    if CANCELLED_STATUS_RE.search(value):
+        return "negative"
+    if ACTIVE_STATUS_RE.search(value):
+        return "positive"
+    return "neutral"
+
+
+def _tokens(text: str) -> set[str]:
+    return {t for t in TOKEN_RE.findall((text or "").lower()) if len(t) > 1}
+
+
+def _jaccard(a: set[str], b: set[str]) -> float:
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)
+
+
+def _identifiers(text: str) -> set[str]:
+    """Tokens carrying a number: K1, Q0.2, LS1, X0.5, 24V."""
+    return {t for t in _tokens(text) if any(ch.isdigit() for ch in t)}
+
+
+def text_similarity(a: str, b: str) -> float:
+    """Token overlap, but never for statements about different identifiers.
+
+    "Q0.1" and "Q0.2" or "K1" and "K2" are different facts even when the rest of
+    the wording matches, so a differing identifier forces similarity to zero.
+    """
+    if _identifiers(a) != _identifiers(b):
+        return 0.0
+    return _jaccard(_tokens(a), _tokens(b))
+
+
+def contradicts(a: str, b: str, threshold: float = 0.75) -> bool:
+    """Two statements that differ only by a negation word contradict each other."""
+    left, right = _tokens(a), _tokens(b)
+    if len(left) < SIMILARITY_MIN_TOKENS or len(right) < SIMILARITY_MIN_TOKENS:
+        return False
+    negated_left = bool(left & NEGATION_TOKENS)
+    negated_right = bool(right & NEGATION_TOKENS)
+    if negated_left == negated_right:
+        return False
+    return _jaccard(left - NEGATION_TOKENS, right - NEGATION_TOKENS) >= threshold
+
+
+REASON_TEXT = {
+    "no_project_document": "у проекта нет канонического документа",
+    "doc_has_no_revision_date": "в документе нет даты пересмотра",
+    "no_decision_id_in_fact": "в факте не назван номер решения",
+    "no_decisions_parsed": "в документе не найдено решений",
+    "doc_unavailable": "документ недоступен",
+}
+
+
+def explain_reason(reason: str) -> str:
+    if reason.startswith("not_in_doc:"):
+        return "в документе нет " + reason.split(":", 1)[1].replace(",", ", ")
+    if reason.startswith("unreadable:"):
+        return "документ недоступен"
+    return REASON_TEXT.get(reason, reason or "актуальность не подтверждена")
+
+
+def classify_fact(hit: dict[str, Any], info: dict[str, Any], *, today=None) -> dict[str, Any]:
+    """Decide whether a stored fact may be shown as a currently valid statement.
+
+    States: ``active`` (document confirms it and keeps it in force),
+    ``history`` (superseded, expired, or cancelled by the document), and
+    ``unconfirmed`` (no usable document or no decision id). Nothing is deleted:
+    the fact stays in Mem0 and is only classified for the injected context.
+    """
+    from datetime import date as _date
+
+    meta = hit.get("metadata") or {}
+    text = " ".join((hit.get("memory") or "").split())
+    ids = decision_ids(text)
+    result: dict[str, Any] = {
+        "state": "unconfirmed",
+        "reason": "",
+        "ids": ids,
+        "doc_statuses": {},
+        "text": text,
+        "observed": meta.get("observation_date"),
+    }
+
+    if meta.get("superseded_by"):
+        result.update(state="history", reason=f"заменён записью {str(meta['superseded_by'])[:8]}")
+        return result
+    expiry = meta.get("expiration_date")
+    if expiry:
+        try:
+            if _date.fromisoformat(str(expiry)) < (today or _date.today()):
+                result.update(state="history", reason=f"срок действия истёк {expiry}")
+                return result
+        except ValueError:
+            pass
+
+    if not info.get("ok"):
+        result["reason"] = info.get("reason") or "doc_unavailable"
+        return result
+    if not info.get("date"):
+        result["reason"] = "doc_has_no_revision_date"
+        return result
+    if not ids:
+        result["reason"] = "no_decision_id_in_fact"
+        return result
+
+    # Only identifiers the document actually defines count: "реле K9" is not a
+    # decision id merely because it looks like one.
+    statuses = {i: info["decisions"][i] for i in ids if i in info["decisions"]}
+    result["doc_statuses"] = statuses
+    if not statuses:
+        result["reason"] = "not_in_doc:" + ",".join(ids)
+        return result
+
+    cancelled = [i for i in ids if i in statuses and status_polarity(statuses[i]) == "negative"]
+    if cancelled:
+        result.update(
+            state="history",
+            reason="документ: " + "; ".join(f"{i} — {statuses[i]}" for i in cancelled),
+        )
+        return result
+
+    result.update(
+        state="active",
+        reason="документ: " + "; ".join(f"{i} — {s}" for i, s in statuses.items()),
+    )
+    return result
+
+
+def describe_state(cls: dict[str, Any], info: dict[str, Any], general: bool) -> str:
+    """One-line verdict shown next to a stored fact."""
+    if cls["state"] == "active":
+        return f"документ {info.get('date') or '?'}: " + "; ".join(
+            f"{i} — {s}" for i, s in cls["doc_statuses"].items()
+        )
+    if cls["state"] == "history":
+        return f"не действует ({cls['reason']})"
+    if general:
+        return "общий факт, вне проекта — документально не подтверждается"
+    label = f"актуальность не подтверждена: {explain_reason(cls['reason'])}"
+    observed = (cls.get("observed") or "")[:10]
+    if observed and info.get("date") and observed < str(info["date"]):
+        label += f"; факт от {observed}, документ от {info['date']}"
+    return label
+
+
+def group_for_context(
+    entries: list[dict[str, Any]],
+    dedup_threshold: float = 0.75,
+    contradiction_threshold: float = 0.75,
+) -> tuple[list[dict], list[list[dict]], list[dict]]:
+    """Split hits into active entries, contradiction groups and history.
+
+    Contradiction: two statements that differ only by negation. If the document
+    confirms one of them, it wins and the other becomes history; otherwise both
+    are reported as an unresolved contradiction and neither is presented as
+    the current state.
+    """
+    active = [e for e in entries if e["cls"]["state"] in ("active", "unconfirmed")]
+    groups: list[list[dict]] = []
+
+    for index, left in enumerate(active):
+        for right in active[index + 1 :]:
+            if left["project_id"] != right["project_id"]:
+                continue
+            if not contradicts(left["body"], right["body"], contradiction_threshold):
+                continue
+            left_active = left["cls"]["state"] == "active"
+            right_active = right["cls"]["state"] == "active"
+            if left_active != right_active:
+                loser = right if left_active else left
+                loser["cls"] = {
+                    **loser["cls"],
+                    "state": "history",
+                    "reason": "противоречит подтверждённому документом факту",
+                }
+                continue
+            for group in groups:
+                if left in group:
+                    if right not in group:
+                        group.append(right)
+                    break
+            else:
+                groups.append([left, right])
+
+    conflicted = {id(entry) for group in groups for entry in group}
+    active = [
+        entry
+        for entry in active
+        if id(entry) not in conflicted and entry["cls"]["state"] in ("active", "unconfirmed")
+    ]
+    history = [entry for entry in entries if entry["cls"]["state"] == "history"]
+
+    # Semantic dedup: keep one representative, count the rest. Nothing is
+    # removed from the store; the duplicates stay addressable in Mem0.
+    kept: list[dict] = []
+    for entry in sorted(active, key=lambda e: (e["cls"]["state"] != "active", -e["score"])):
+        for representative in kept:
+            if representative["project_id"] != entry["project_id"]:
+                continue
+            if contradicts(representative["body"], entry["body"], contradiction_threshold):
+                continue
+            if text_similarity(representative["body"], entry["body"]) >= dedup_threshold:
+                representative["dupes"].append(entry)
+                break
+        else:
+            kept.append(entry)
+
+    return kept, groups, history
+
+
+# --------------------------------------------------------------- metrics ----
+
+def dir_bytes(path: str | Path, skip_names: set[str] | None = None) -> int:
+    total = 0
+    for root, dirs, files in os.walk(path):
+        if skip_names:
+            dirs[:] = [d for d in dirs if d not in skip_names]
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return total
+
+
+def store_metrics(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Data size of the memory store; the model cache is reported separately."""
+    store = Path(cfg.get("store", STAGE1 / "store"))
+    models = Path(cfg.get("models_dir", MODELS))
+    try:
+        data = dir_bytes(store, skip_names={"models"} if models.is_relative_to(store) else None)
+        models_bytes = dir_bytes(models) if models.is_dir() else 0
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    return {
+        "ok": True,
+        "store": str(store),
+        "data_bytes": data,
+        "data_mb": round(data / 1048576, 2),
+        "models_bytes": models_bytes,
+        "models_mb": round(models_bytes / 1048576, 1),
+    }
+
+
+def pending_metrics(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Unprocessed events still waiting in the capture queue."""
+    queue = Path(cfg.get("queue_dir") or QUEUE_DIR)
+    events = 0
+    conversations = 0
+    try:
+        for path in sorted(queue.glob("*.jsonl")):
+            conversations += 1
+            with path.open(encoding="utf-8") as fh:
+                events += sum(1 for line in fh if line.strip())
+        locks = list(queue.glob("*.lock"))
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    now = time.time()
+    orphans = [p for p in locks if not (queue / f"{p.stem}.jsonl").exists()]
+    old = 0
+    for path in locks:
+        try:
+            if now - path.stat().st_mtime > 86400:
+                old += 1
+        except OSError:
+            pass
+    return {
+        "ok": True,
+        "queue": str(queue),
+        "conversations": conversations,
+        "events": events,
+        "lock_files": len(locks),
+        "orphan_locks": len(orphans),
+        "old_locks": old,
     }
