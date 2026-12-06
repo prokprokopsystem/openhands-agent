@@ -10,7 +10,6 @@ Any failure exits 0 with no output, so a broken index can never block a chat.
 
 import json
 import os
-import re
 import sys
 import time
 from pathlib import Path
@@ -25,8 +24,11 @@ AGENT_ID = "m2-pilot"
 TOP_K = 8
 MAX_FRAGMENTS = 4
 FRAGMENT_CHARS = 300
-TOTAL_CHARS = 1400
+TOTAL_CHARS = 1600
 MIN_QUERY_CHARS = 3
+
+STAGE1_MAX_FACTS = 3
+STAGE1_HISTORY_ITEMS = 2
 
 # OpenHands parses stdout as JSON, so nothing but the final object may land
 # there. Keep a private handle on the real stdout and point fd 1 at stderr, so
@@ -107,20 +109,6 @@ def fragments(query: str) -> list[str]:
     return out
 
 
-def stage1_verdict(info: dict, ids: list[str], general: bool) -> str:
-    """Describe the live status of the decisions named in a stored fact."""
-    if general:
-        return "общий факт, вне проекта — документально не подтверждается"
-    if info.get("reason") == "no_project_document":
-        return "у проекта нет канонического документа — актуальность не подтверждена"
-    if not info.get("ok"):
-        return "документ недоступен — актуальность не подтверждена"
-    if not ids:
-        return f"документ {info.get('date') or '?'} — решения не названы"
-    parts = [f"{i} — {info['decisions'].get(i, 'в документе нет')}" for i in ids]
-    return f"документ {info.get('date') or '?'}: " + "; ".join(parts)
-
-
 def stage1_fragments(query: str, working_dir: str | None, session_id: str | None = None) -> list[str]:
     """Facts written automatically (M3 stage-1 write path), project first.
 
@@ -149,6 +137,7 @@ def stage1_fragments(query: str, working_dir: str | None, session_id: str | None
     if not targets:
         return []
 
+    per_project = int(cfg.get("recall_fetch_per_project", 6))
     with s1.store_lock(cfg["store"], wait=3.0) as got:
         if not got:
             log("stage1 store busy, fragments skipped")
@@ -159,7 +148,7 @@ def stage1_fragments(query: str, working_dir: str | None, session_id: str | None
             try:
                 found = mem.search(
                     query,
-                    top_k=4,
+                    top_k=per_project,
                     filters={"agent_id": cfg.get("agent_id", "stage1-write"), "project_id": project_id},
                 )
             except Exception as exc:
@@ -174,28 +163,88 @@ def stage1_fragments(query: str, working_dir: str | None, session_id: str | None
     # Current status is taken from the document itself at read time: a fact
     # stored yesterday may describe a decision the document has since replaced.
     info = s1.doc_facts(ctx.get("canonical_doc"))
-    out: list[str] = []
-    general_used = 0
+    entries: list[dict] = []
     for project_id, hit in hits:
         meta = hit.get("metadata") or {}
-        is_general = not meta.get("project_path")
-        if is_general and general_used >= 1:
-            continue
         body = " ".join((hit.get("memory") or "").split())
-        if len(body) > FRAGMENT_CHARS:
-            body = body[:FRAGMENT_CHARS].rsplit(" ", 1)[0] + "…"
-        conv = str(meta.get("source_conversation") or "?")
-        ids = sorted({re.sub(r"\s+", "", m).replace("К", "K") for m in s1.DECISION_RE.findall(body)})
-        verdict = stage1_verdict(info, ids, is_general)
-        label = meta.get("project_id") or project_id
-        out.append(
-            f"- {label} · записано из разговора {conv[:8]}"
-            f" · {meta.get('observation_date', '?')} · {verdict}\n  {body}"
+        if not body:
+            continue
+        cls = s1.classify_fact(hit, info)
+        if not meta.get("project_path"):
+            # The general bucket is not covered by any project's document.
+            cls = {**cls, "state": "unconfirmed", "reason": "general_fact", "doc_statuses": {}}
+        entries.append(
+            {
+                "project_id": meta.get("project_id") or project_id,
+                "general": not meta.get("project_path"),
+                "meta": meta,
+                "body": body,
+                "score": float(hit.get("score") or 0.0),
+                "cls": cls,
+                "dupes": [],
+            }
         )
-        if is_general:
-            general_used += 1
-        if len(out) >= 3:
+    if not entries:
+        return []
+
+    kept, conflicts, history = s1.group_for_context(
+        entries,
+        dedup_threshold=float(cfg.get("dedup_similarity", 0.75)),
+        contradiction_threshold=float(cfg.get("contradiction_similarity", 0.75)),
+    )
+
+    out: list[str] = []
+    if info.get("ok") and info.get("date"):
+        out.append(
+            f"[Канонический документ: {info['path']}, дата {info['date']} — "
+            "при расхождении действует документ]"
+        )
+
+    def short(text: str, limit: int = FRAGMENT_CHARS) -> str:
+        return text if len(text) <= limit else text[:limit].rsplit(" ", 1)[0] + "…"
+
+    def fact_line(entry: dict) -> str:
+        meta = entry["meta"]
+        conv = str(meta.get("source_conversation") or "?")
+        verdict = s1.describe_state(entry["cls"], info, entry["general"])
+        tail = ""
+        if entry["dupes"]:
+            tail = f" · ещё {len(entry['dupes'])} похожих по смыслу (сохранены в Mem0)"
+        return (
+            f"- {entry['project_id']} · записано из разговора {conv[:8]}"
+            f" · {meta.get('observation_date', '?')} · {verdict}{tail}\n"
+            f"  {short(entry['body'])}"
+        )
+
+    # A contradiction is more useful than a third similar fact, so it takes a slot.
+    fact_budget = max(1, int(cfg.get("recall_max_facts", STAGE1_MAX_FACTS)) - len(conflicts))
+    shown = 0
+    general_used = 0
+    for entry in kept:
+        if shown >= fact_budget:
             break
+        if entry["general"] and general_used >= 1:
+            continue
+        out.append(fact_line(entry))
+        shown += 1
+        if entry["general"]:
+            general_used += 1
+
+    for group in conflicts:
+        lines = [
+            f"- ⚠ ПРОТИВОРЕЧИЕ ({group[0]['project_id']}): два сохранённых факта "
+            "противоречат друг другу; что действует — не установлено."
+        ]
+        for index, entry in enumerate(group[:2]):
+            lines.append(f"  {'AB'[index]}: {short(entry['body'], 200)}")
+        out.append("\n".join(lines))
+
+    for entry in history[: int(cfg.get("recall_history_items", STAGE1_HISTORY_ITEMS))]:
+        if entry["cls"]["reason"]:
+            out.append(
+                f"- история ({entry['project_id']}): {entry['cls']['reason']}; "
+                "старая запись сохранена в Mem0 и не подаётся как действующая"
+            )
     return out
 
 
