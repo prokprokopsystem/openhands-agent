@@ -2,6 +2,11 @@
 """Скачивает оригинальный видеоролик и сохраняет его в Nextcloud вместе
 с исходной ссылкой и описанием пользователя.
 
+Видео гарантированно воспроизводится в браузере: MP4, H.264, AAC, yuv420p,
+faststart. При скачивании предпочитается уже совместимый поток, чтобы
+не перекодировать без нужды. Если совместимого нет — FFmpeg перекодирует,
+исходник сохраняется рядом.
+
 Рецепт не составляется: ни ингредиентов, ни шагов, ни кадров, ни транскрипта.
 Если скачивание не удалось, сохраняется `source.md` с точной причиной ошибки.
 
@@ -15,13 +20,27 @@ import json
 import re
 import subprocess
 import sys
-from datetime import date, datetime, timezone
+from datetime import date, datetime
 from pathlib import Path
 
-YTDLP = "/projects/.tools/bin/yt-dlp"
-TOOLS = "/projects/.tools/bin"
+TOOLS = Path("/projects/.tools/bin")
+YTDLP = str(TOOLS / "yt-dlp")
+FFMPEG = str(TOOLS / "ffmpeg")
+FFPROBE = str(TOOLS / "ffprobe")
+
 WORK_ROOT = Path("/projects/_staging/recipes")
 DAV_UPLOAD = Path(__file__).with_name("dav_upload.py")
+
+VIDEO_CODECS = {"h264"}
+AUDIO_CODECS = {"aac"}
+PIX_FMT = "yuv420p"
+CONTAINERS = {"mov", "mp4", "m4a", "3gp", "3g2", "mj2"}
+
+# Уже совместимый поток предпочитается: перекодирование не нужно.
+# Сортировка важнее фильтра по префиксу кодека: TikTok называет поток "h264",
+# YouTube — "avc1.64002A", и фильтр по строке пропускает один из вариантов.
+FORMAT_SELECTOR = "bv*+ba/b"
+FORMAT_SORT = "vcodec:h264,res,acodec:aac"
 
 
 def run(cmd: list[str], timeout: int = 1800) -> subprocess.CompletedProcess:
@@ -42,30 +61,6 @@ def slugify(text: str, limit: int = 30) -> str:
     return text[:limit].rstrip("-") or "video"
 
 
-def fetch_metadata(url: str) -> tuple[dict | None, str]:
-    result = run([YTDLP, "--no-warnings", "--no-playlist", "-J", url], timeout=300)
-    if result.returncode != 0:
-        return None, last_error(result.stderr)
-    try:
-        info = json.loads(result.stdout)
-    except json.JSONDecodeError as exc:
-        return None, f"не разобран ответ yt-dlp: {exc}"
-    return info, ""
-
-
-def download(url: str, target: Path) -> tuple[bool, str]:
-    result = run([
-        YTDLP, "--no-warnings", "--no-playlist",
-        "-f", "bv*+ba/b", "--merge-output-format", "mp4",
-        "--ffmpeg-location", TOOLS, "-o", str(target), url,
-    ])
-    if result.returncode != 0:
-        return False, last_error(result.stderr)
-    if not target.exists() or target.stat().st_size == 0:
-        return False, "yt-dlp завершился без ошибки, но файл не создан"
-    return True, ""
-
-
 def sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -78,14 +73,171 @@ def human_duration(seconds) -> str:
     if seconds in (None, ""):
         return "—"
     try:
-        total = int(float(seconds or 0))
+        total = int(float(seconds))
     except (TypeError, ValueError):
         return "—"
     return f"{total // 60}:{total % 60:02d}"
 
 
-def write_source(folder: Path, args, info: dict | None, status: str, error: str,
-                 video: Path | None) -> Path:
+# --- проверка совместимости -------------------------------------------------
+
+
+def has_faststart(path: Path) -> bool:
+    """moov должен идти раньше mdat, иначе браузер ждёт весь файл."""
+    with path.open("rb") as handle:
+        head = handle.read(4 * 1024 * 1024)
+    moov = head.find(b"moov")
+    mdat = head.find(b"mdat")
+    return moov != -1 and (mdat == -1 or moov < mdat)
+
+
+def probe(path: Path) -> dict:
+    result = run([FFPROBE, "-v", "error", "-print_format", "json",
+                  "-show_streams", "-show_format", str(path)], timeout=300)
+    if result.returncode != 0:
+        return {"error": last_error(result.stderr)}
+    try:
+        data = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        return {"error": f"ffprobe вернул неразборчивый JSON: {exc}"}
+
+    streams = data.get("streams") or []
+    video = next((s for s in streams if s.get("codec_type") == "video"
+                  and not (s.get("disposition") or {}).get("attached_pic")), None)
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    fmt = data.get("format") or {}
+    return {
+        "container": fmt.get("format_name") or "",
+        "duration": fmt.get("duration"),
+        "video_codec": (video or {}).get("codec_name"),
+        "video_profile": (video or {}).get("profile"),
+        "pix_fmt": (video or {}).get("pix_fmt"),
+        "width": (video or {}).get("width"),
+        "height": (video or {}).get("height"),
+        "audio_codec": (audio or {}).get("codec_name"),
+        "has_video": video is not None,
+        "has_audio": audio is not None,
+    }
+
+
+def incompatibilities(info: dict) -> list[str]:
+    if info.get("error"):
+        return ["ffprobe не прочитал файл: " + info["error"]]
+    problems = []
+    if not info["has_video"]:
+        problems.append("нет видеопотока")
+    if (info.get("video_codec") or "") not in VIDEO_CODECS:
+        problems.append(f"видеокодек {info.get('video_codec') or '—'} вместо h264")
+    if (info.get("pix_fmt") or "") != PIX_FMT:
+        problems.append(f"цветность {info.get('pix_fmt') or '—'} вместо yuv420p")
+    if info["has_audio"] and (info.get("audio_codec") or "") not in AUDIO_CODECS:
+        problems.append(f"аудиокодек {info.get('audio_codec') or '—'} вместо aac")
+    container = info.get("container") or ""
+    if not any(part.strip() in CONTAINERS for part in container.split(",")):
+        problems.append(f"контейнер {container or '—'} вместо mp4")
+    return problems
+
+
+def transcode(source: Path, target: Path) -> tuple[bool, str]:
+    result = run([
+        FFMPEG, "-hide_banner", "-y", "-i", str(source),
+        "-c:v", "libx264", "-preset", "medium", "-crf", "20",
+        "-pix_fmt", PIX_FMT, "-profile:v", "high", "-level", "4.1",
+        "-c:a", "aac", "-b:a", "128k", "-ac", "2",
+        "-movflags", "+faststart", "-f", "mp4", str(target),
+    ])
+    if result.returncode != 0:
+        return False, last_error(result.stderr)
+    if not target.exists() or target.stat().st_size == 0:
+        return False, "FFmpeg завершился без ошибки, но файл не создан"
+    return True, ""
+
+
+def verify(path: Path, expected_duration) -> tuple[bool, dict]:
+    """Проверка результата перед загрузкой в Nextcloud."""
+    info = probe(path)
+    problems = incompatibilities(info)
+    faststart = has_faststart(path)
+    if not faststart:
+        problems.append("нет faststart: moov после mdat")
+    try:
+        got = float(info.get("duration") or 0)
+        want = float(expected_duration or 0)
+        if want and abs(got - want) > 1.0:
+            problems.append(f"длительность {got:.1f} с вместо {want:.1f} с")
+    except (TypeError, ValueError):
+        pass
+    if path.exists() and path.stat().st_size == 0:
+        problems.append("файл пустой")
+    info["faststart"] = faststart
+    info["problems"] = problems
+    info["ok"] = not problems
+    return not problems, info
+
+
+# --- скачивание -------------------------------------------------------------
+
+
+def fetch_metadata(url: str) -> tuple[dict | None, str]:
+    result = run([YTDLP, "--no-warnings", "--no-playlist", "-J", url], timeout=300)
+    if result.returncode != 0:
+        return None, last_error(result.stderr)
+    try:
+        return json.loads(result.stdout), ""
+    except json.JSONDecodeError as exc:
+        return None, f"не разобран ответ yt-dlp: {exc}"
+
+
+def download(url: str, target: Path) -> tuple[bool, str, str]:
+    """Возвращает (успех, ошибка, выбранный формат)."""
+    result = run([
+        YTDLP, "--no-warnings", "--no-playlist",
+        "-f", FORMAT_SELECTOR, "-S", FORMAT_SORT,
+        "--merge-output-format", "mp4",
+        "--ffmpeg-location", str(TOOLS), "-o", str(target), url,
+    ])
+    if result.returncode != 0:
+        return False, last_error(result.stderr), ""
+    if not target.exists() or target.stat().st_size == 0:
+        return False, "yt-dlp завершился без ошибки, но файл не создан", ""
+    match = re.search(r"Downloading 1 format\(s\): (\S+)", result.stdout + result.stderr)
+    return True, "", match.group(1) if match else ""
+
+
+# --- загрузка ---------------------------------------------------------------
+
+
+def remote_has_file(name: str, filename: str) -> bool | None:
+    result = subprocess.run(
+        [sys.executable, str(DAV_UPLOAD), "--src", ".", "--name", name,
+         "--check", "--file", filename],
+        capture_output=True, text=True, timeout=300,
+    )
+    if result.returncode == 0:
+        return True
+    if result.returncode == 3:
+        return False
+    return None
+
+
+def upload(folder: Path, name: str) -> tuple[int, dict]:
+    result = subprocess.run(
+        [sys.executable, str(DAV_UPLOAD), "--src", str(folder), "--name", name],
+        capture_output=True, text=True, timeout=1800,
+    )
+    try:
+        report = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        report = {"error": (result.stdout or result.stderr)[-500:]}
+    return result.returncode, report
+
+
+# --- отчёт ------------------------------------------------------------------
+
+
+def write_report(path: Path, args, info: dict | None, status: str, error: str,
+                 video: Path | None, video_name: str, compat: dict,
+                 check: dict | None, note: str) -> Path:
     meta = info or {}
     uploaded_date = meta.get("upload_date") or ""
     if uploaded_date:
@@ -130,11 +282,9 @@ def write_source(folder: Path, args, info: dict | None, status: str, error: str,
     ]
     if video and video.exists():
         lines += [
-            f"- Имя: `{video.name}`",
+            f"- Имя: `{video_name}`",
             f"- Размер: {video.stat().st_size} байт",
             f"- SHA-256: `{sha256(video)}`",
-            "",
-            "Оригинал скачан без изменений: без перекодирования, обрезки и наложения.",
         ]
     else:
         lines += [
@@ -146,33 +296,163 @@ def write_source(folder: Path, args, info: dict | None, status: str, error: str,
             error or "причина не определена",
             "```",
         ]
-    path = folder / "source.md"
+
+    if check:
+        lines += [
+            "",
+            "# Совместимость с браузерами",
+            "",
+            "Требование: MP4, H.264, AAC, yuv420p, faststart.",
+            "",
+            f"- Контейнер: {check.get('container') or '—'}",
+            f"- Видео: {check.get('video_codec') or '—'} "
+            f"({check.get('video_profile') or '—'}), "
+            f"{check.get('width')}x{check.get('height')}, {check.get('pix_fmt') or '—'}",
+            f"- Звук: {check.get('audio_codec') or '—'}",
+            f"- faststart: {'да' if check.get('faststart') else 'нет'}",
+            f"- Проверка: {'пройдена' if check.get('ok') else 'не пройдена'}",
+        ]
+        if check.get("problems"):
+            lines.append(f"- Замечания: {'; '.join(check['problems'])}")
+
+    if compat:
+        src = compat.get("source") or {}
+        if compat.get("transcoded"):
+            lines += [
+                "",
+                "# Перекодирование",
+                "",
+                f"Совместимого потока не было: исходный `{src.get('video_codec') or '—'}` "
+                f"({src.get('pix_fmt') or '—'}) перекодирован в H.264 yuv420p через FFmpeg. "
+                f"Исходник сохранён рядом как `{compat.get('source_name')}` "
+                f"({compat.get('source_bytes') or 0} байт) и не удалялся.",
+            ]
+        else:
+            lines += [
+                "",
+                "# Перекодирование",
+                "",
+                "Не требовалось: скачан уже совместимый поток "
+                f"`{src.get('video_codec') or '—'}`"
+                f"{', формат ' + compat['format_id'] if compat.get('format_id') else ''}.",
+            ]
+
+    if note:
+        lines += ["", note]
+
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
 
 
-def remote_has_video(name: str) -> bool | None:
-    result = subprocess.run(
-        [sys.executable, str(DAV_UPLOAD), "--src", ".", "--name", name, "--check"],
-        capture_output=True, text=True, timeout=300,
-    )
-    if result.returncode == 0:
-        return True
-    if result.returncode == 3:
-        return False
-    return None
+# --- основной путь ----------------------------------------------------------
 
 
-def upload(folder: Path, name: str) -> tuple[int, dict]:
-    result = subprocess.run(
-        [sys.executable, str(DAV_UPLOAD), "--src", str(folder), "--name", name],
-        capture_output=True, text=True, timeout=1800,
-    )
-    try:
-        report = json.loads(result.stdout)
-    except json.JSONDecodeError:
-        report = {"error": (result.stdout or result.stderr)[-500:]}
-    return result.returncode, report
+def save_new(args, info: dict, video_id: str) -> tuple[str, dict]:
+    title = info.get("title") or args.description or "video"
+    name = f"{date.today().isoformat()}-{slugify(args.description or title)}-{video_id}"
+    folder = WORK_ROOT / name
+    suffix = 2
+    while (folder / "video.mp4").exists():
+        folder = WORK_ROOT / f"{name}-{suffix}"
+        suffix += 1
+    name = folder.name
+    folder.mkdir(parents=True, exist_ok=True)
+
+    if not args.no_upload and remote_has_file(name, "video.mp4"):
+        return "exists", {"folder": folder, "name": name, "video": None,
+                          "video_bytes": 0, "error": ""}
+
+    raw = folder / "download.mp4"
+    ok, error, format_id = download(args.url, raw)
+    if not ok:
+        write_report(folder / "source.md", args, info, "failed", error, None,
+                     "video.mp4", {}, None, "")
+        return "failed", {"folder": folder, "name": name, "video": None,
+                          "video_bytes": 0, "error": error}
+
+    source_info = probe(raw)
+    needed = incompatibilities(source_info) or (
+        [] if has_faststart(raw) else ["нет faststart"])
+    target = folder / "video.mp4"
+    compat = {"source": source_info, "format_id": format_id, "transcoded": bool(needed)}
+
+    if not needed:
+        raw.rename(target)
+    else:
+        ok, error = transcode(raw, target)
+        if not ok:
+            write_report(folder / "source.md", args, info, "failed",
+                         "перекодирование не удалось: " + error, None, "video.mp4",
+                         compat, None, "Скачанный исходник оставлен в `download.mp4`.")
+            return "failed", {"folder": folder, "name": name, "video": None,
+                              "video_bytes": 0, "error": error}
+        keep = folder / "video-source.mp4"
+        raw.rename(keep)
+        compat["source_name"] = keep.name
+        compat["source_bytes"] = keep.stat().st_size
+
+    ok, check = verify(target, info.get("duration"))
+    status = "ok" if ok else "failed"
+    error = "" if ok else "проверка совместимости не пройдена: " + "; ".join(check["problems"])
+    write_report(folder / "source.md", args, info, status, error, target,
+                 "video.mp4", compat, check, "")
+    return status, {"folder": folder, "name": name, "video": target,
+                    "video_bytes": target.stat().st_size if target.exists() else 0,
+                    "error": error, "transcoded": compat["transcoded"]}
+
+
+def save_compat_copy(args, info: dict) -> tuple[str, dict]:
+    """Совместимая копия для уже сохранённой папки. Старый файл не трогается."""
+    name = args.name
+    existing = args.file
+    folder = WORK_ROOT / f"{name}-compat-{date.today().isoformat()}"
+    folder.mkdir(parents=True, exist_ok=True)
+
+    compat_name = "video-h264.mp4"
+    if not args.no_upload and remote_has_file(name, compat_name):
+        return "exists", {"folder": folder, "name": name, "video": None,
+                          "video_bytes": 0, "error": "",
+                          "note": f"{compat_name} уже сохранён в Nextcloud"}
+
+    raw = folder / "download.mp4"
+    ok, error, format_id = download(args.url, raw)
+    if not ok:
+        write_report(folder / "source-compat.md", args, info, "failed", error, None,
+                     compat_name, {}, None, "")
+        return "failed", {"folder": folder, "name": name, "video": None,
+                          "video_bytes": 0, "error": error}
+
+    source_info = probe(raw)
+    needed = incompatibilities(source_info) or (
+        [] if has_faststart(raw) else ["нет faststart"])
+    target = folder / compat_name
+    compat = {"source": source_info, "format_id": format_id, "transcoded": bool(needed)}
+
+    if not needed:
+        raw.rename(target)
+    else:
+        ok, error = transcode(raw, target)
+        if not ok:
+            write_report(folder / "source-compat.md", args, info, "failed",
+                         "перекодирование не удалось: " + error, None, compat_name,
+                         compat, None, f"Файл `{existing}` в Nextcloud не изменялся.")
+            return "failed", {"folder": folder, "name": name, "video": None,
+                              "video_bytes": 0, "error": error}
+        keep = folder / "video-source.mp4"
+        raw.rename(keep)
+        compat["source_name"] = keep.name
+        compat["source_bytes"] = keep.stat().st_size
+
+    ok, check = verify(target, info.get("duration"))
+    status = "ok" if ok else "failed"
+    error = "" if ok else "проверка совместимости не пройдена: " + "; ".join(check["problems"])
+    note = (f"Совместимая копия добавлена {date.today().isoformat()}. "
+            f"Сохранённый ранее `{existing}` не изменялся и не удалялся.")
+    write_report(folder / "source-compat.md", args, info, status, error, target,
+                 compat_name, compat, check, note)
+    return status, {"folder": folder, "name": name, "video": target,
+                    "video_bytes": target.stat().st_size if target.exists() else 0,
+                    "error": error, "transcoded": compat["transcoded"]}
 
 
 def main() -> int:
@@ -180,55 +460,72 @@ def main() -> int:
     parser.add_argument("--url", required=True)
     parser.add_argument("--description", default="", help="описание от пользователя, дословно")
     parser.add_argument("--no-upload", action="store_true", help="только скачать, без Nextcloud")
+    parser.add_argument("--compat-copy", action="store_true",
+                        help="добавить совместимую копию в существующую папку, "
+                             "не трогая сохранённый файл")
+    parser.add_argument("--name", help="имя существующей папки в Nextcloud (для --compat-copy)")
+    parser.add_argument("--file", default="video.mp4",
+                        help="имя уже сохранённого файла (для --compat-copy)")
     args = parser.parse_args()
+
+    if args.compat_copy and not args.name:
+        parser.error("--compat-copy требует --name")
 
     WORK_ROOT.mkdir(parents=True, exist_ok=True)
     info, meta_error = fetch_metadata(args.url)
-
-    video_id = (info or {}).get("id") or hashlib.sha1(args.url.encode()).hexdigest()[:8]
-    title = (info or {}).get("title") or args.description or "video"
-    name = f"{date.today().isoformat()}-{slugify(args.description or title)}-{video_id}"
-    folder = WORK_ROOT / name
-    folder.mkdir(parents=True, exist_ok=True)
-
-    if not args.no_upload and remote_has_video(name):
-        print(json.dumps({
-            "folder": str(folder), "name": name, "status": "exists",
-            "title": (info or {}).get("title") or "", "video_id": video_id,
-            "video_bytes": 0, "error": "",
-            "upload": "skipped: видео уже сохранено в Nextcloud",
-        }, ensure_ascii=False, indent=2))
-        return 0
-
-    status, error = "ok", ""
-    video: Path | None = None
     if info is None:
-        status, error = "failed", meta_error
-    else:
-        target = folder / "video.mp4"
-        ok, error = download(args.url, target)
-        if ok:
-            video = target
+        # Ссылка и описание сохраняются даже без метаданных: имя строится
+        # из описания и хэша ссылки.
+        name = (args.name if args.compat_copy
+                else f"{date.today().isoformat()}-{slugify(args.description)}-"
+                     f"{hashlib.sha1(args.url.encode()).hexdigest()[:8]}")
+        folder = WORK_ROOT / f"{name}-failed-{date.today().isoformat()}"
+        folder.mkdir(parents=True, exist_ok=True)
+        write_report(folder / "source.md", args, None, "failed", meta_error, None,
+                     args.file, {}, None, "")
+        summary = {"folder": str(folder), "name": name, "status": "failed",
+                   "error": meta_error}
+        if args.no_upload:
+            summary["upload"] = "skipped"
         else:
-            status = "failed"
+            code, report = upload(folder, name)
+            summary["upload"] = {"code": code,
+                                 "uploaded": len(report.get("uploaded") or []),
+                                 "error": report.get("error")}
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 1
 
-    write_source(folder, args, info, status, error, video)
+    video_id = info.get("id") or hashlib.sha1(args.url.encode()).hexdigest()[:8]
+    status, result = (save_compat_copy(args, info) if args.compat_copy
+                      else save_new(args, info, video_id))
+
     summary = {
-        "folder": str(folder),
-        "name": name,
+        "folder": str(result["folder"]),
+        "name": result["name"],
         "status": status,
-        "title": (info or {}).get("title") or "",
+        "title": info.get("title") or "",
         "video_id": video_id,
-        "video_bytes": video.stat().st_size if video else 0,
-        "error": error,
     }
+    if result.get("video"):
+        summary["video_file"] = result["video"].name
+        summary["video_bytes"] = result["video_bytes"]
+    if "transcoded" in result:
+        summary["transcoded"] = result["transcoded"]
+    if result.get("note"):
+        summary["note"] = result["note"]
+    summary["error"] = result.get("error", "")
 
     if args.no_upload:
         summary["upload"] = "skipped"
         print(json.dumps(summary, ensure_ascii=False, indent=2))
-        return 0 if status == "ok" else 1
+        return 0 if status in ("ok", "exists") else 1
 
-    code, report = upload(folder, name)
+    if status == "exists":
+        summary["upload"] = "skipped: файл уже в Nextcloud"
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 0
+
+    code, report = upload(result["folder"], result["name"])
     summary["upload"] = {
         "code": code,
         "uploaded": len(report.get("uploaded") or []),
@@ -239,7 +536,7 @@ def main() -> int:
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     if status != "ok":
         return 1
-    return 0 if code == 0 else 2
+    return 0 if code in (0, 2) else 2
 
 
 if __name__ == "__main__":

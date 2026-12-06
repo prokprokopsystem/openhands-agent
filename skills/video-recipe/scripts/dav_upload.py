@@ -86,12 +86,14 @@ def main() -> int:
     parser.add_argument("--name", required=True, help="имя папки внутри «00 — На разбор»")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--check", action="store_true",
-                        help="только проверить, есть ли папка с видео; 0 — есть, 3 — нет")
+                        help="только проверить, есть ли файл; 0 — есть, 3 — нет")
+    parser.add_argument("--file", default="video.mp4",
+                        help="имя файла для --check")
     args = parser.parse_args()
 
     if args.check:
         url = (f"{DAV_BASE}/{RECIPES_ROOT}/{urllib.parse.quote(args.name, safe='')}"
-               "/video.mp4")
+               f"/{urllib.parse.quote(args.file, safe='')}")
         code, size = head_size(url)
         exists = code == "200"
         print(json.dumps({"exists": exists, "code": code, "size": size},
