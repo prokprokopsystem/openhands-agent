@@ -151,6 +151,39 @@ import sqlite3;print(sqlite3.connect('$T/x.sqlite').execute('select count(*) fro
 check "в архиве 4 точки (копия консистентна)" "$rows" "4"
 
 # ===========================================================================
+echo "== 2e. Временные видеорецепты исключены, остальное в _staging и work-workspace — нет =="
+new_sandbox t2e
+S="$SRV/openhands-agent"
+mkdir -p "$S/work-workspace/_staging/recipes/job-1" "$S/work-workspace/_staging/other" \
+         "$S/work-workspace/project-a"
+head -c 8192 /dev/urandom > "$S/work-workspace/_staging/recipes/job-1/video.mp4"
+printf 'work\n'             > "$S/work-workspace/_staging/recipes/job-1/source.md"
+printf 'staging\n'          > "$S/work-workspace/_staging/other/data.txt"
+printf 'project\n'          > "$S/work-workspace/project-a/file.txt"
+out=$(run_backup); rc=$?
+check "код возврата 0" "$rc" "0"
+A=$(newest_archive "$B/daily")
+listing=$(tar tzf "$A" | grep -v '/$' | sed 's#^openhands-agent/##' | sort)
+grep -q '_staging/recipes/' <<<"$listing" && bad "видеорецепты попали в архив" || ok "видеорецепты исключены"
+grep -q '_staging/other/data.txt' <<<"$listing" && ok "остальной _staging в архиве" || bad "_staging потерян целиком"
+grep -q 'work-workspace/project-a/file.txt' <<<"$listing" && ok "рабочая область не затронута" || bad "рабочая область потеряна"
+grep -q 'docs/a.md' <<<"$listing" && ok "прочие данные на месте" || bad "прочие данные потеряны"
+
+echo "== 2f. Изменение только видеорецепта не создаёт новый архив =="
+head -c 8192 /dev/urandom > "$S/work-workspace/_staging/recipes/job-1/video.mp4"
+out=$(run_backup)
+grep -q 'SKIP daily' <<<"$out" && ok "правка рецепта не считается изменением" || bad "рецепт вызвал копирование: $out"
+printf '# doc v2\n' > "$S/docs/a.md"
+out=$(run_backup)
+grep -q 'START daily' <<<"$out" && ok "изменение документа замечено" || bad "изменение документа не замечено: $out"
+grep -q '_staging/recipes/' <<<"$(tar tzf "$A" | grep -v '/$' | sed 's#^openhands-agent/##')" \
+    && bad "видеорецепты всё же попали" || ok "исключение держится после изменения"
+printf '{"cmd":"whoami"}\n' > "$S/config/agent-canvas/bash_events/e3"
+head -c 8192 /dev/urandom > "$S/work-workspace/_staging/recipes/job-1/video.mp4"
+out=$(run_backup)
+grep -q 'SKIP daily' <<<"$out" && ok "правка рецепта и шум — пропуск" || bad "ложное копирование: $out"
+
+# ===========================================================================
 echo "== 3. Повреждённый архив → пересборка =="
 printf 'garbage' > "$A"
 out=$(run_backup)

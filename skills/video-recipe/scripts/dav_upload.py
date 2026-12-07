@@ -9,11 +9,15 @@
   * ничего не удаляется.
 
 Коды возврата: 0 — всё загружено, 2 — часть файлов уже была, 1 — ошибка.
+Режим --verify сверяет размер и SHA-256 каждого файла с удалённой копией:
+0 — всё совпало, 1 — есть отсутствующие или отличающиеся файлы.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -21,22 +25,33 @@ import urllib.parse
 import sys
 from pathlib import Path
 
-SSH_HOST = "mini-server"
-CURL_CONFIG = "~/.config/recipes-nextcloud/dav.cfg"
-DAV_BASE = "http://10.77.0.2:11000/remote.php/dav/files/Prokop%20Asystentnewbot"
+SSH_HOST = os.environ.get("OH_DAV_SSH_HOST", "mini-server")
+CURL_CONFIG = os.environ.get("OH_DAV_CFG", "~/.config/recipes-nextcloud/dav.cfg")
+DAV_BASE = (os.environ.get("OH_DAV_BASE", "http://10.77.0.2:11000")
+            + "/remote.php/dav/files/Prokop%20Asystentnewbot")
 RECIPES_ROOT = "Shared/00%20%e2%80%94%20%d0%9d%d0%b0%20%d1%80%d0%b0%d0%b7%d0%b1%d0%be%d1%80"
+# Только для локальных испытаний: команды выполняются здесь, а не через SSH.
+LOCAL_MODE = os.environ.get("OH_DAV_LOCAL") == "1"
 
 
 def remote(cmd: str, *, stdin_path: Path | None = None, timeout: int = 900) -> subprocess.CompletedProcess:
     handle = open(stdin_path, "rb") if stdin_path else subprocess.DEVNULL
+    argv = ["bash", "-c", cmd] if LOCAL_MODE else ["ssh", SSH_HOST, cmd]
     try:
         return subprocess.run(
-            ["ssh", SSH_HOST, cmd],
-            stdin=handle, capture_output=True, text=True, timeout=timeout,
+            argv, stdin=handle, capture_output=True, text=True, timeout=timeout,
         )
     finally:
         if stdin_path:
             handle.close()
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def http_code(url: str, args: str, *, stdin_path: Path | None = None, body: bool = False) -> tuple[str, str]:
@@ -80,6 +95,43 @@ def put_file(url: str, path: Path) -> str:
                      stdin_path=path)[0]
 
 
+def remote_sha256(url: str) -> str:
+    """SHA-256 удалённой копии: поток читается на хосте, файл не сохраняется."""
+    result = remote(f"curl -sS -m 900 -K {CURL_CONFIG} {shlex.quote(url)} | sha256sum")
+    out = (result.stdout or "").strip().split()
+    return out[0] if out else ""
+
+
+def verify_files(files: list[Path], base: Path, name: str) -> dict:
+    """Сверяет размер и SHA-256 локальных файлов с удалённой копией.
+
+    Папка назначения передаётся отдельно: локальный каталог совместимой копии
+    называется иначе, чем папка в Nextcloud.
+    """
+    folder_url = (f"{DAV_BASE}/{RECIPES_ROOT}/{urllib.parse.quote(name, safe='')}")
+    report = {"folder": name, "ok": False, "files": [], "missing": [], "mismatched": []}
+    for path in files:
+        relative = path.relative_to(base).as_posix()
+        url = f"{folder_url}/{urllib.parse.quote(relative, safe='/')}"
+        local_bytes = path.stat().st_size
+        local_sha = sha256_file(path)
+        code, remote_bytes = head_size(url)
+        item = {"file": relative, "exists": code == "200", "code": code,
+                "local_bytes": local_bytes, "remote_bytes": remote_bytes,
+                "local_sha": local_sha, "remote_sha": "", "size_ok": False, "sha_ok": False}
+        if item["exists"]:
+            item["remote_sha"] = remote_sha256(url)
+            item["size_ok"] = remote_bytes == local_bytes
+            item["sha_ok"] = bool(item["remote_sha"]) and item["remote_sha"] == local_sha
+            if not item["sha_ok"]:
+                report["mismatched"].append(relative)
+        else:
+            report["missing"].append(relative)
+        report["files"].append(item)
+    report["ok"] = all(item["sha_ok"] for item in report["files"]) and bool(report["files"])
+    return report
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Загрузить рецепт в Nextcloud")
     parser.add_argument("--src", required=True, help="каталог рецепта или отдельный файл")
@@ -89,6 +141,8 @@ def main() -> int:
                         help="только проверить, есть ли файл; 0 — есть, 3 — нет")
     parser.add_argument("--file", default="video.mp4",
                         help="имя файла для --check")
+    parser.add_argument("--verify", action="store_true",
+                        help="сверить размер и SHA-256 с удалённой копией; 0 — совпало")
     args = parser.parse_args()
 
     if args.check:
@@ -110,6 +164,11 @@ def main() -> int:
     if not files:
         print(json.dumps({"error": "нечего загружать"}, ensure_ascii=False))
         return 1
+
+    if args.verify:
+        report = verify_files(files, src if src.is_dir() else src.parent, args.name)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report["ok"] else 1
 
     encoded_name = urllib.parse.quote(args.name, safe="")
     folder_url = f"{DAV_BASE}/{RECIPES_ROOT}/{encoded_name}"

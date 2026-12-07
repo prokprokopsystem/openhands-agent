@@ -13,6 +13,8 @@
 #      Qdrant) через штатный SQLite Backup API; исходные базы исключаются из прохода
 #      tar, поэтому оригинал и его копия не попадают в один архив.
 #   Плюс: код возврата tar проверяется явно и не маскируется конвейером.
+#   4. точечное исключение work-workspace/_staging/recipes — временные файлы
+#      видеорецептов. Остальное содержимое _staging и work-workspace остаётся.
 #
 # Контейнеры (OpenHands, Amnezia, Nextcloud) не останавливаются: съём идёт с живого дерева.
 
@@ -46,6 +48,10 @@ WEEKLY_FILE="$WEEKLY_DIR/openhands_$ISO_WEEK.tar.gz"
 # Не существенные данные: воспроизводимые окружения, кэши, журнал команд Canvas,
 # кэш моделей fastembed и symlink на сам диск архивов.
 EXCL_DIR_NAMES="venv __pycache__ node_modules .git bash_events cache"
+# Точечные исключения по пути от SRC_ROOT. Только временные видеорецепты:
+# весь остальной _staging и вся остальная рабочая область копируются как прежде.
+# Список обязан совпадать с фильтром в python-блоке, иначе отпечаток разойдётся с архивом.
+EXCL_REL_PATHS="work-workspace/_staging/recipes"
 # Список обязан совпадать с фильтрами в python-блоке (SKIP_FILES / SKIP_SUFFIX),
 # иначе отпечаток и состав архива разойдутся.
 EXCL_FILE_PATTERNS="owner_lease.json *.lock *.tmp *.swp *.swo *.pyc *-journal *-wal *-shm"
@@ -82,13 +88,14 @@ WORK=$(mktemp -d "${TMPDIR:-/var/tmp}/openhands-backup.XXXXXX") || die "FAIL can
 # stdout: "<fingerprint> <entries> <db_ok> <db_bad>"
 # файлы: dbs-ok.list / dbs-bad.list (пути относительно SRC_ROOT)
 # ненулевой код: отпечаток получить не удалось
-FP_LINE=$(python3 - "$SRC_ROOT" "$WORK" "$EXCL_DIR_NAMES" "$SRC_NAME" <<'PY'
+FP_LINE=$(python3 - "$SRC_ROOT" "$WORK" "$EXCL_DIR_NAMES" "$SRC_NAME" "$EXCL_REL_PATHS" <<'PY'
 import hashlib
 import os
 import sqlite3
 import sys
 
 root, work, dir_names, src_name = sys.argv[1], sys.argv[2], sys.argv[3].split(), sys.argv[4]
+skip_paths = [p.strip("/") for p in sys.argv[5].split() if p.strip()]
 MAGIC = b"SQLite format 3\x00"
 SKIP_FILES = {"owner_lease.json"}                 # heartbeat беседы, меняется постоянно
 SKIP_SUFFIX = (".lock", ".tmp", ".swp", ".swo", ".pyc", "-journal", "-wal", "-shm")
@@ -97,7 +104,13 @@ entries = sqlite_ok = sqlite_bad = 0
 ok_list, bad_list = [], []
 
 
+def under_skip_path(rel):
+    return any(rel == p or rel.startswith(p + "/") for p in skip_paths)
+
+
 def excluded(parts):
+    if under_skip_path("/".join(parts)):
+        return True
     if any(part in dir_names for part in parts[:-1]):
         return True
     for i in range(len(parts) - 1):              # <...>/store/models — кэш fastembed
@@ -151,6 +164,12 @@ total = hashlib.sha256()
 
 for dirpath, dirnames, filenames in os.walk(root, onerror=lambda e: walk_errors.append(repr(e))):
     dirnames[:] = sorted(d for d in dirnames if d not in dir_names)
+    if skip_paths:
+        # Обрезаем ровно исключённый каталог, чтобы не читать его впустую.
+        base = os.path.relpath(dirpath, root)
+        base_parts = [] if base == "." else base.split(os.sep)
+        dirnames[:] = [d for d in dirnames
+                       if "/".join(base_parts + [d]).strip("/") not in skip_paths]
     for name in sorted(filenames):
         path = os.path.join(dirpath, name)
         rel = os.path.relpath(path, root)
@@ -249,6 +268,7 @@ if [ "$SKIPPED" -eq 0 ]; then
 
     EXCL_ARGS=(--exclude="backups")
     for name in $EXCL_DIR_NAMES; do EXCL_ARGS+=(--exclude="$name"); done
+    for rel in $EXCL_REL_PATHS; do EXCL_ARGS+=(--exclude="$SRC_NAME/$rel"); done
     EXCL_ARGS+=(--exclude="*/store/models")
     for pat in $EXCL_FILE_PATTERNS; do EXCL_ARGS+=(--exclude="$pat"); done
 
