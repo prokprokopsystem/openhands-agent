@@ -591,7 +591,7 @@ def main() -> int:
         write_report(folder / "source.md", args, None, "failed", meta_error, None,
                      args.file, {}, None, "")
         summary = {"folder": str(folder), "name": name, "status": "failed",
-                   "error": meta_error}
+                   "error": meta_error, "cleanup": "skipped: статус не ok"}
         if args.no_upload:
             summary["upload"] = "skipped"
         else:
@@ -624,11 +624,13 @@ def main() -> int:
 
     if args.no_upload:
         summary["upload"] = "skipped"
+        summary["cleanup"] = "skipped: --no-upload"
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 0 if status in ("ok", "exists") else 1
 
     if status == "exists":
         summary["upload"] = "skipped: файл уже в Nextcloud"
+        summary["cleanup"] = "skipped: нечего удалять"
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 0
 
