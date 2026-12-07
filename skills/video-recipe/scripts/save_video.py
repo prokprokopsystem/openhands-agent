@@ -10,13 +10,17 @@ faststart. При скачивании предпочитается уже со�
 Рецепт не составляется: ни ингредиентов, ни шагов, ни кадров, ни транскрипта.
 Если скачивание не удалось, сохраняется `source.md` с точной причиной ошибки.
 
-Ничего не удаляет и не перезаписывает.
+Ничего не удаляет до подтверждения. Локальные временные файлы удаляются только
+после того, как Nextcloud вернул все файлы с совпадающими размером и SHA-256.
+При любой неопределённости — ошибка загрузки, недоступный сервер, расхождение
+хэшей, неполная передача, посторонний файл в каталоге — файлы остаются на месте.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -28,7 +32,7 @@ YTDLP = str(TOOLS / "yt-dlp")
 FFMPEG = str(TOOLS / "ffmpeg")
 FFPROBE = str(TOOLS / "ffprobe")
 
-WORK_ROOT = Path("/projects/_staging/recipes")
+WORK_ROOT = Path(os.environ.get("OH_WORK_ROOT", "/projects/_staging/recipes"))
 DAV_UPLOAD = Path(__file__).with_name("dav_upload.py")
 
 VIDEO_CODECS = {"h264"}
@@ -232,6 +236,109 @@ def upload(folder: Path, name: str) -> tuple[int, dict]:
     return result.returncode, report
 
 
+# --- подтверждение и очистка -------------------------------------------------
+
+
+def folder_files(folder: Path) -> list[Path]:
+    """Файлы задания в порядке контракта. Каталог `subs` контрактом не предусмотрен."""
+    return sorted(p for p in folder.rglob("*")
+                  if p.is_file() and "subs" not in p.relative_to(folder).parts)
+
+
+def verify_upload(folder: Path, name: str) -> dict:
+    """Сверяет размер и SHA-256 с удалённой копией. Имя папки в Nextcloud
+    передаётся отдельно: локальный каталог совместимой копии называется иначе."""
+    result = subprocess.run(
+        [sys.executable, str(DAV_UPLOAD), "--src", str(folder), "--name", name,
+         "--verify"],
+        capture_output=True, text=True, timeout=1800,
+    )
+    try:
+        report = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        report = {"ok": False, "error": (result.stdout or result.stderr)[-500:]}
+    report["ok"] = bool(report.get("ok")) and result.returncode == 0
+    return report
+
+
+def cleanup_confirmed(folder: Path, expected: list[Path], verification: dict) -> dict:
+    """Удаляет только файлы, подтверждённые в Nextcloud.
+
+    Ничего не удаляется, если каталог не является прямым потомком рабочего корня,
+    если в каталоге появились файлы вне набора задания или если хотя бы один файл
+    не подтверждён по SHA-256. Каталог удаляется только пустой, без рекурсии.
+    """
+    report = {"deleted": [], "kept": [], "removed_folder": False, "reason": ""}
+    try:
+        if folder.resolve().parent != WORK_ROOT.resolve():
+            report["reason"] = "каталог не является прямым потомком рабочего корня"
+            return report
+        current = set(folder_files(folder))
+        stray = current - set(expected)
+        if stray:
+            report["reason"] = ("в каталоге есть файлы вне задания: "
+                                + ", ".join(sorted(p.name for p in stray)))
+            report["kept"] = sorted(p.name for p in current)
+            return report
+        confirmed = {item["file"] for item in verification.get("files") or []
+                     if item.get("sha_ok")}
+        for path in expected:
+            relative = path.relative_to(folder).as_posix()
+            if relative in confirmed and path.exists():
+                path.unlink()
+                report["deleted"].append(relative)
+            else:
+                report["kept"].append(relative)
+        if report["kept"]:
+            report["reason"] = "не все файлы подтверждены — каталог сохранён"
+            return report
+        try:
+            folder.rmdir()
+            report["removed_folder"] = True
+        except OSError as exc:
+            report["reason"] = f"каталог не пуст или занят: {exc}"
+    except OSError as exc:
+        report["reason"] = f"ошибка файловой системы: {exc}"
+    return report
+
+
+def publish(folder: Path, name: str, no_upload: bool,
+            allow_cleanup: bool = True) -> dict:
+    """Загрузка → подтверждение размеров и SHA-256 → удаление подтверждённого.
+
+    `allow_cleanup=False` оставляет локальные файлы при любой загрузке: ветка
+    ошибки сохраняет манифест в Nextcloud, но не убирает рабочую копию.
+    """
+    if no_upload:
+        return {"upload": "skipped", "cleanup": "skipped: --no-upload"}
+    expected = folder_files(folder)
+    if not expected:
+        return {"error": "нечего загружать", "cleanup": "skipped"}
+    code, report = upload(folder, name)
+    summary = {
+        "code": code,
+        "uploaded": len(report.get("uploaded") or []),
+        "exists": len(report.get("exists") or []),
+        "failed": report.get("failed") or [],
+        "error": report.get("error"),
+    }
+    if code not in (0, 2) or report.get("error"):
+        summary["cleanup"] = "skipped: загрузка не подтверждена"
+        return summary
+    verification = verify_upload(folder, name)
+    summary["verify"] = {"ok": verification["ok"],
+                         "missing": verification.get("missing") or [],
+                         "mismatched": verification.get("mismatched") or []}
+    if not verification["ok"]:
+        summary["cleanup"] = "skipped: размер или SHA-256 не совпали"
+        return summary
+    if not allow_cleanup:
+        summary["cleanup"] = "skipped: статус ролика не ok"
+        return summary
+    summary["cleanup"] = cleanup_confirmed(folder, expected, verification)
+    return summary
+
+
 # --- отчёт ------------------------------------------------------------------
 
 
@@ -356,11 +463,11 @@ def save_new(args, info: dict, video_id: str) -> tuple[str, dict]:
         folder = WORK_ROOT / f"{name}-{suffix}"
         suffix += 1
     name = folder.name
-    folder.mkdir(parents=True, exist_ok=True)
 
     if not args.no_upload and remote_has_file(name, "video.mp4"):
         return "exists", {"folder": folder, "name": name, "video": None,
                           "video_bytes": 0, "error": ""}
+    folder.mkdir(parents=True, exist_ok=True)
 
     raw = folder / "download.mp4"
     ok, error, format_id = download(args.url, raw)
@@ -406,13 +513,13 @@ def save_compat_copy(args, info: dict) -> tuple[str, dict]:
     name = args.name
     existing = args.file
     folder = WORK_ROOT / f"{name}-compat-{date.today().isoformat()}"
-    folder.mkdir(parents=True, exist_ok=True)
 
     compat_name = "video-h264.mp4"
     if not args.no_upload and remote_has_file(name, compat_name):
         return "exists", {"folder": folder, "name": name, "video": None,
                           "video_bytes": 0, "error": "",
                           "note": f"{compat_name} уже сохранён в Nextcloud"}
+    folder.mkdir(parents=True, exist_ok=True)
 
     raw = folder / "download.mp4"
     ok, error, format_id = download(args.url, raw)
@@ -525,18 +632,19 @@ def main() -> int:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 0
 
-    code, report = upload(result["folder"], result["name"])
-    summary["upload"] = {
-        "code": code,
-        "uploaded": len(report.get("uploaded") or []),
-        "exists": len(report.get("exists") or []),
-        "failed": report.get("failed") or [],
-        "error": report.get("error"),
-    }
+    # Удаление локальных файлов — только при status == "ok". Ветка ошибки
+    # загружает манифест, но рабочую копию сохраняет.
+    published = publish(result["folder"], result["name"],
+                        no_upload=args.no_upload, allow_cleanup=(status == "ok"))
+    summary["upload"] = {key: published[key] for key in
+                         ("code", "uploaded", "exists", "failed", "error") if key in published}
+    if "verify" in published:
+        summary["verify"] = published["verify"]
+    summary["cleanup"] = published.get("cleanup")
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     if status != "ok":
         return 1
-    return 0 if code in (0, 2) else 2
+    return 0 if published.get("code") in (0, 2) else 2
 
 
 if __name__ == "__main__":
