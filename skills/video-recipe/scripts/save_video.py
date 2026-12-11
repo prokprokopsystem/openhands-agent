@@ -302,7 +302,33 @@ def cleanup_confirmed(folder: Path, expected: list[Path], verification: dict) ->
     return report
 
 
-def publish(folder: Path, name: str, no_upload: bool,
+def discard_failed(folder: Path) -> dict:
+    """Убирает рабочую папку неудачного прогона.
+
+    Ролика нет — ссылка и описание не сохраняются ни локально, ни в Nextcloud.
+    Каталог вне рабочего корня и каталог с посторонним содержимым не трогается.
+    """
+    report = {"removed_folder": False, "reason": ""}
+    try:
+        if not folder.exists():
+            report["removed_folder"] = True
+            return report
+        if folder.resolve().parent != WORK_ROOT.resolve():
+            report["reason"] = "каталог не является прямым потомком рабочего корня"
+            return report
+        for path in folder_files(folder):
+            if path.is_symlink() or path.is_dir():
+                report["reason"] = f"неожиданный элемент: {path.name}"
+                return report
+            path.unlink()
+        folder.rmdir()
+        report["removed_folder"] = True
+    except OSError as exc:
+        report["reason"] = f"ошибка файловой системы: {exc}"
+    return report
+
+
+def publish(folder: Path, name: str, no_upload: bool, 
             allow_cleanup: bool = True) -> dict:
     """Загрузка → подтверждение размеров и SHA-256 → удаление подтверждённого.
 
@@ -590,25 +616,10 @@ def main() -> int:
     WORK_ROOT.mkdir(parents=True, exist_ok=True)
     info, meta_error = fetch_metadata(args.url)
     if info is None:
-        # Ссылка и описание сохраняются даже без метаданных: имя строится
-        # из описания и хэша ссылки.
-        name = (args.name if args.compat_copy
-                else f"{date.today().isoformat()}-{slugify(args.description)}-"
-                     f"{hashlib.sha1(args.url.encode()).hexdigest()[:8]}")
-        folder = WORK_ROOT / f"{name}-failed-{date.today().isoformat()}"
-        folder.mkdir(parents=True, exist_ok=True)
-        write_report(folder / "source.md", args, None, "failed", meta_error, None,
-                     args.file, {}, None, "")
-        summary = {"folder": str(folder), "name": name, "status": "failed",
-                   "error": meta_error, "cleanup": "skipped: статус не ok"}
-        if args.no_upload:
-            summary["upload"] = "skipped"
-        else:
-            code, report = upload(folder, name)
-            summary["upload"] = {"code": code,
-                                 "uploaded": len(report.get("uploaded") or []),
-                                 "error": report.get("error")}
-        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        print(json.dumps({"status": "failed", "error": meta_error,
+                          "upload": "skipped: ролик не скачан",
+                          "cleanup": "skipped: нечего сохранять"},
+                         ensure_ascii=False, indent=2))
         return 1
 
     video_id = info.get("id") or hashlib.sha1(args.url.encode()).hexdigest()[:8]
@@ -631,6 +642,12 @@ def main() -> int:
         summary["note"] = result["note"]
     summary["error"] = result.get("error", "")
 
+    if status not in ("ok", "exists"):
+        summary["upload"] = "skipped: ролик не скачан"
+        summary["cleanup"] = discard_failed(result["folder"])
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 1
+
     if args.no_upload:
         summary["upload"] = "skipped"
         summary["cleanup"] = "skipped: --no-upload"
@@ -643,18 +660,13 @@ def main() -> int:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 0
 
-    # Удаление локальных файлов — только при status == "ok". Ветка ошибки
-    # загружает манифест, но рабочую копию сохраняет.
-    published = publish(result["folder"], result["name"],
-                        no_upload=args.no_upload, allow_cleanup=(status == "ok"))
+    published = publish(result["folder"], result["name"], no_upload=args.no_upload)
     summary["upload"] = {key: published[key] for key in
                          ("code", "uploaded", "exists", "failed", "error") if key in published}
     if "verify" in published:
         summary["verify"] = published["verify"]
     summary["cleanup"] = published.get("cleanup")
     print(json.dumps(summary, ensure_ascii=False, indent=2))
-    if status != "ok":
-        return 1
     return 0 if published.get("code") in (0, 2) else 2
 
 
