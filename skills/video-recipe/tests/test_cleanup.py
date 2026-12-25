@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import json
 import os
 import shutil
 import subprocess
@@ -283,13 +284,33 @@ class CleanupTest(unittest.TestCase):
         self.assertTrue((folder / "video.mp4").exists())
         self.assertTrue((folder / "source.md").exists())
 
-    def test_failed_status_uploads_but_keeps_files(self):
-        folder = self.job("job-failed", {"source.md": b"# failed\n"})
-        report = self.publish(folder, "job-failed", allow_cleanup=False)
-        self.assertEqual(report["code"], 0)
-        self.assertIn("не ok", report["cleanup"])
-        self.assertTrue((folder / "source.md").exists())
-        self.assertIn(f"{RECIPES_DIR}/job-failed/source.md", self.dav.store)
+    def test_failed_download_saves_nothing(self):
+        result = subprocess.run(
+            [sys.executable, str(SCRIPTS / "save_video.py"),
+             "--url", "http://127.0.0.1:1/none.mp4", "--description", "тестовый ролик"],
+            capture_output=True, text=True, env=dict(os.environ), timeout=180)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        answer = json.loads(result.stdout)
+        self.assertEqual(answer["status"], "failed")
+        self.assertIn("ролик не скачан", answer["upload"])
+        self.assertTrue(answer["error"])
+        self.assertEqual(self.dav.store, {})
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_discard_failed_helper_removes_report_only_folder(self):
+        folder = self.job("job-discard", {"source.md": b"# failed\n"})
+        report = self.save_video.discard_failed(folder)
+        self.assertTrue(report["removed_folder"])
+        self.assertFalse(folder.exists())
+
+    def test_discard_failed_refuses_outside_work_root(self):
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (outside / "source.md").write_bytes(b"# failed\n")
+        report = self.save_video.discard_failed(outside)
+        self.assertFalse(report["removed_folder"])
+        self.assertIn("прямым потомком", report["reason"])
+        self.assertTrue((outside / "source.md").exists())
 
     def test_stray_file_blocks_cleanup(self):
         files = {"video.mp4": b"h" * 1024, "source.md": b"# manifest\n"}
