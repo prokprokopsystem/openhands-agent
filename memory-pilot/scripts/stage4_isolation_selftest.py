@@ -337,6 +337,136 @@ def test_e(cfg: dict) -> None:
         s1.close_memory(mem)
 
 
+def test_f(cfg: dict) -> None:
+    """Reject malformed/unexpected general extraction responses and retry safely."""
+    mem = None
+    original_check = s1.is_operational_assignment
+    try:
+        cfg_f = {
+            **cfg,
+            "collection": "stage4_selftest_general_reject_memories",
+            "custom_instructions": "Правила: сохраняй ограничения, настройки и предпочтения.",
+        }
+        mem = build(cfg_f)
+        holder = {"raw": ""}
+
+        def stub(*args, **kwargs):
+            return holder["raw"]
+
+        mem.llm.generate_response = stub
+
+        def enqueue(conv: str, count: int = 2):
+            records = [
+                {
+                    "conversation_id": conv,
+                    "event_index": i + 1,
+                    "event_id": f"{conv}-{i + 1}",
+                    "role": "user",
+                    "ts": "2026-12-30T12:00:00",
+                    "text": f"Сообщение {i + 1}: ограничение рабочего каталога /tmp.",
+                    "project_id": "general",
+                }
+                for i in range(count)
+            ]
+            s1.rewrite_queue(conv, records)
+            return records
+
+        def general_facts():
+            return mem.get_all(
+                filters={"agent_id": cfg_f["agent_id"], "project_id": "general"},
+                top_k=20,
+            ).get("results") or []
+
+        def write_log() -> str:
+            path = s1.LOG_DIR / "stage1_write.log"
+            return path.read_text(encoding="utf-8") if path.exists() else ""
+
+        malformed = "stage4-general-malformed-json"
+        malformed_records = enqueue(malformed)
+        holder["raw"] = '{"memory": [{"text": "SECRET-RAW-MALFORMED"}'
+        out_bad = hook_write.process_conversation(malformed, cfg_f, {"__memory__": mem})
+        log_text = write_log()
+        check(
+            "F1 damaged JSON is rejected, queue kept and no fact stored",
+            out_bad.get("status") == "extraction_incomplete"
+            and s1.read_queue(malformed) == malformed_records
+            and general_facts() == []
+            and "general extraction rejected: response is not valid JSON" in log_text
+            and "SECRET-RAW-MALFORMED" not in log_text,
+            f"status={out_bad.get('status')} queued={len(s1.read_queue(malformed))} facts={len(general_facts())}",
+        )
+
+        unexpected = "stage4-general-unexpected-structure"
+        unexpected_records = enqueue(unexpected)
+        holder["raw"] = '{"memory": {"text": "SECRET-RAW-UNEXPECTED"}}'
+        out_unexpected = hook_write.process_conversation(unexpected, cfg_f, {"__memory__": mem})
+        log_text = write_log()
+        check(
+            "F2 unexpected response structure is rejected, queue kept, no fact stored",
+            out_unexpected.get("status") == "extraction_incomplete"
+            and s1.read_queue(unexpected) == unexpected_records
+            and general_facts() == []
+            and "response has unexpected structure" in log_text
+            and "SECRET-RAW-UNEXPECTED" not in log_text,
+            f"status={out_unexpected.get('status')} queued={len(s1.read_queue(unexpected))} facts={len(general_facts())}",
+        )
+
+        def boom(text):
+            raise RuntimeError("SECRET-CHECK-BOOM")
+
+        s1.is_operational_assignment = boom
+        check_conv = "stage4-general-check-error"
+        check_records = enqueue(check_conv)
+        holder["raw"] = '{"memory": [{"text": "SECRET-RAW-CHECK"}]}'
+        out_check = hook_write.process_conversation(check_conv, cfg_f, {"__memory__": mem})
+        s1.is_operational_assignment = original_check
+        log_text = write_log()
+        check(
+            "F3 check error is rejected safely, queue kept and filter restored",
+            out_check.get("status") == "extraction_incomplete"
+            and s1.read_queue(check_conv) == check_records
+            and general_facts() == []
+            and "general extraction check failed (RuntimeError)" in log_text
+            and "SECRET-CHECK-BOOM" not in log_text
+            and "SECRET-RAW-CHECK" not in log_text
+            and mem.llm.generate_response is stub,
+            f"status={out_check.get('status')} queued={len(s1.read_queue(check_conv))} facts={len(general_facts())}",
+        )
+
+        holder["raw"] = json.dumps(
+            {
+                "memory": [
+                    {
+                        "id": "0",
+                        "text": "Ограничение: формат отчётов — ISO 8601.",
+                        "attributed_to": "user",
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        )
+        out_retry = hook_write.process_conversation(malformed, cfg_f, {"__memory__": mem})
+        retry_facts = general_facts()
+        state = s1.read_state(malformed)
+        out_again = hook_write.process_conversation(malformed, cfg_f, {"__memory__": mem})
+        check(
+            "F4 retry after rejection writes durable fact once and empties queue",
+            out_retry.get("status") == "written"
+            and s1.read_queue(malformed) == []
+            and len(retry_facts) == 1
+            and "ISO 8601" in str(retry_facts[0].get("memory") or "")
+            and int(state.get("written_total", 0)) == len(malformed_records)
+            and out_again.get("status") == "no_data"
+            and len(general_facts()) == 1,
+            f"status={out_retry.get('status')} queued={len(s1.read_queue(malformed))} facts={len(retry_facts)} written_total={state.get('written_total')}",
+        )
+    except Exception as exc:
+        check("F test completes", False, f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}")
+    finally:
+        s1.is_operational_assignment = original_check
+        s1.close_memory(mem)
+
+
 def main() -> int:
     cfg = setup()
     print(f"root: {ROOT}\nmodels: {MODELS}")
@@ -345,6 +475,7 @@ def main() -> int:
     test_c(cfg)
     test_d(cfg)
     test_e(cfg)
+    test_f(cfg)
     failed = [n for n, ok, _ in RESULTS if not ok]
     print(f"{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed")
     if failed:

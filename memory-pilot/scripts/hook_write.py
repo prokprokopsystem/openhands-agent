@@ -114,33 +114,43 @@ def general_extraction_filter(mem, spec: dict[str, Any]):
     """Drop operational task assignments from a general-layer extraction response.
 
     Filtering happens before Mem0 persists extracted records, so no temporary
-    assignment enters the general layer and no existing record is deleted.
+    assignment enters the general layer and no existing record is deleted. A
+    response that cannot be verified is rejected with ExtractionIncomplete;
+    the existing hook retry path keeps the queue intact for the next attempt.
     """
     if not spec.get("general"):
         yield
         return
     original = mem.llm.generate_response
 
+    def rejected(reason: str):
+        raise s1.ExtractionIncomplete(f"general extraction rejected: {reason}")
+
     def filtered(*args: Any, **kwargs: Any):
         raw = original(*args, **kwargs)
-        if not isinstance(raw, str):
-            return raw
         try:
-            data = json.loads(raw)
-        except Exception:
-            return raw
-        if not isinstance(data, dict) or not isinstance(data.get("memory"), list):
-            return raw
-        kept = []
-        for item in data["memory"]:
-            if not isinstance(item, dict):
-                continue
-            text = item.get("text")
-            if isinstance(text, str) and s1.is_operational_assignment(text):
-                continue
-            kept.append(item)
-        data["memory"] = kept
-        return json.dumps(data, ensure_ascii=False)
+            if not isinstance(raw, str):
+                rejected("response is not a string")
+            try:
+                data = json.loads(raw)
+            except Exception as exc:
+                rejected(f"response is not valid JSON ({type(exc).__name__})")
+            if not isinstance(data, dict) or not isinstance(data.get("memory"), list):
+                rejected("response has unexpected structure")
+            kept = []
+            for item in data["memory"]:
+                if not isinstance(item, dict) or not isinstance(item.get("text"), str):
+                    rejected("response has unexpected memory item")
+                if not s1.is_operational_assignment(item["text"]):
+                    kept.append(item)
+            data["memory"] = kept
+            return json.dumps(data, ensure_ascii=False)
+        except s1.ExtractionIncomplete:
+            raise
+        except Exception as exc:
+            raise s1.ExtractionIncomplete(
+                f"general extraction check failed ({type(exc).__name__})"
+            ) from exc
 
     mem.llm.generate_response = filtered
     try:
