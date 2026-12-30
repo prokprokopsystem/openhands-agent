@@ -95,18 +95,6 @@ def global_scope(cfg: dict[str, Any]) -> bool:
     return str(cfg.get("scope") or "global") == "global"
 
 
-def _under(path: Path, root: str) -> bool:
-    try:
-        path.relative_to(Path(root).expanduser().resolve())
-        return True
-    except Exception:
-        return False
-
-
-def _looks_like_hash(name: str) -> bool:
-    return bool(re.fullmatch(r"[0-9a-f]{6,}", name))
-
-
 def find_doc(cfg: dict[str, Any], project_path: Path) -> str | None:
     """Existing decision document of a project; nothing is ever created."""
     for relative in cfg.get("doc_candidates") or []:
@@ -150,12 +138,11 @@ def resolve_context(
     working_dir: str | None = None,
     session_id: str | None = None,
 ) -> dict[str, Any]:
-    """Decide which project a conversation belongs to, from existing metadata only.
+    """Decide which project a conversation belongs to from the explicit map only.
 
-    Order of precedence: an explicit entry in ``projects``, then a real directory
-    under one of ``project_roots`` (identity = directory name), otherwise the
-    general bucket. Ephemeral workspaces (per-canvas hash dirs under /tmp or the
-    container's scratch space) are never turned into projects.
+    A directory that is not listed in ``projects`` is never turned into a project
+    by its folder name. This keeps arbitrary work directories and Canvas hash
+    workspaces in the general bucket instead of inventing a project identity.
     """
     ctx: dict[str, Any] = {
         "project_id": None,
@@ -185,21 +172,6 @@ def resolve_context(
         )
         return ctx
 
-    if str(cfg.get("scope") or "global") != "global":
-        return ctx
-    if not path.is_dir():
-        return ctx
-    if any(_under(path, root) for root in cfg.get("ephemeral_roots") or []):
-        return ctx
-    if any(_looks_like_hash(part) for part in path.parts[-2:]):
-        return ctx
-    if not any(_under(path, root) for root in cfg.get("project_roots") or []):
-        return ctx
-    ctx.update(
-        project_id=path.name,
-        project_path=str(path),
-        canonical_doc=find_doc(cfg, path),
-    )
     return ctx
 
 
@@ -548,11 +520,69 @@ def build_memory(cfg: dict[str, Any], *, with_llm: bool = True):
     return mem
 
 
+def close_memory(mem: Any) -> None:
+    """Release the embedded Qdrant folder lock and the SQLite history handle.
+
+    mem0 2.2.1 closes its history DB in ``Memory.close()`` but leaves the local
+    Qdrant client open; without the explicit client close the next process gets
+    "Storage folder ... is already accessed by another instance".
+    """
+    if mem is None:
+        return
+    try:
+        client = getattr(getattr(mem, "vector_store", None), "client", None)
+        if client is not None:
+            client.close()
+    except Exception:
+        pass
+    try:
+        mem.close()
+    except Exception:
+        pass
+
+
 def release_store(cache: dict[str, Any] | None = None) -> None:
-    """Drop Memory/Qdrant references so the folder lock is actually released."""
+    """Close every cached Memory/Qdrant handle before dropping references."""
     if cache is not None:
+        for value in list(cache.values()):
+            if value is not None:
+                close_memory(value)
         cache.clear()
     gc.collect()
+
+
+def general_fact_allowed(
+    cfg: dict[str, Any],
+    meta: dict[str, Any],
+    body: str,
+    *,
+    current_project: str | None,
+) -> bool:
+    """Best-effort guard for the shared general bucket.
+
+    Existing records have no migration marker, so this uses the metadata and
+    classification that already exist: project-scoped records, superseded or
+    expired records and records naming another known project are not shown from
+    the shared bucket. Old misattributed facts without such metadata cannot be
+    reliably distinguished and are reported as a known limitation.
+    """
+    if meta.get("project_path") or str(meta.get("scope") or "") == "project":
+        return False
+    if meta.get("project_id") not in (None, "", general_id(cfg)):
+        return False
+    known = {general_id(cfg)}
+    for spec in (cfg.get("projects") or {}).values():
+        pid = str(spec.get("project_id") or "")
+        if pid:
+            known.add(pid)
+    known.discard(general_id(cfg))
+    lowered = (body or "").lower()
+    for pid in known:
+        if pid == current_project:
+            continue
+        if re.search(r"(?<![0-9a-zA-Zа-яА-ЯёЁ_-])" + re.escape(pid.lower()) + r"(?![0-9a-zA-Zа-яА-ЯёЁ_-])", lowered):
+            return False
+    return True
 
 
 # ---------------------------------------------------------------- health ----

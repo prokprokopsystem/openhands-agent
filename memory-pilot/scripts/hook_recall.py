@@ -67,46 +67,74 @@ def degraded_notice(session_id: str | None, reason: str) -> None:
     )
 
 
-def fragments(query: str) -> list[str]:
-    import memcfg
+def project_context(working_dir: str | None, session_id: str | None = None) -> tuple[dict, dict | None]:
+    """Resolve the explicit project map once for both recall paths."""
+    import stage1_common as s1
 
+    try:
+        cfg = s1.load_config()
+    except Exception:
+        return {}, None
+    return cfg, s1.resolve_context(cfg, working_dir, session_id)
+
+
+def fragments(query: str, project_id: str | None) -> list[str]:
+    import memcfg
+    import stage1_common as s1
+
+    if not project_id:
+        return []
     # Qdrant local mode happily creates an empty store at a missing path, which
     # would look like "no memories" instead of an outage. Fail loudly instead.
     if not (memcfg.STORE / "qdrant_db").is_dir():
         raise RuntimeError(f"store missing: {memcfg.STORE / 'qdrant_db'}")
 
-    mem = memcfg.memory()
-    names = [c.name for c in mem.vector_store.list_cols().collections]
-    if memcfg.COLLECTION not in names:
-        raise RuntimeError(f"collection {memcfg.COLLECTION!r} missing")
-    count = mem.vector_store.client.count(memcfg.COLLECTION, exact=False).count
-    if not count:
-        raise RuntimeError(f"collection {memcfg.COLLECTION!r} is empty")
+    with s1.store_lock(memcfg.STORE, wait=3.0) as got:
+        if not got:
+            log("m2 store busy, fragments skipped")
+            return []
+        mem = None
+        try:
+            mem = memcfg.memory()
+            names = [c.name for c in mem.vector_store.list_cols().collections]
+            if memcfg.COLLECTION not in names:
+                raise RuntimeError(f"collection {memcfg.COLLECTION!r} missing")
+            count = mem.vector_store.client.count(memcfg.COLLECTION, exact=False).count
+            if not count:
+                raise RuntimeError(f"collection {memcfg.COLLECTION!r} is empty")
 
-    result = mem.search(query, top_k=TOP_K, filters={"agent_id": AGENT_ID})
+            result = mem.search(
+                query,
+                top_k=TOP_K,
+                filters={"agent_id": AGENT_ID, "project_id": project_id},
+            )
 
-    out: list[str] = []
-    seen: set[tuple[str, str]] = set()
-    for hit in result.get("results", []):
-        meta = hit.get("metadata") or {}
-        if meta.get("superseded_by"):
-            continue
-        key = (meta.get("project_id", "?"), f"{meta.get('source_path')}#{meta.get('section')}")
-        if key in seen:
-            continue
-        seen.add(key)
+            out: list[str] = []
+            seen: set[tuple[str, str]] = set()
+            for hit in result.get("results", []):
+                meta = hit.get("metadata") or {}
+                if meta.get("project_id") != project_id or meta.get("superseded_by"):
+                    continue
+                key = (meta.get("project_id", "?"), f"{meta.get('source_path')}#{meta.get('section')}")
+                if key in seen:
+                    continue
+                seen.add(key)
 
-        body = " ".join((hit.get("memory") or "").split())
-        if len(body) > FRAGMENT_CHARS:
-            body = body[:FRAGMENT_CHARS].rsplit(" ", 1)[0] + "…"
-        out.append(
-            f"- {meta.get('project_id', '?')} · {meta.get('source_path', '?')}"
-            f" · §{meta.get('section', '?')}"
-            f" · дата {meta.get('doc_date', '?')}\n  {body}"
-        )
-        if len(out) >= MAX_FRAGMENTS:
-            break
-    return out
+                body = " ".join((hit.get("memory") or "").split())
+                if len(body) > FRAGMENT_CHARS:
+                    body = body[:FRAGMENT_CHARS].rsplit(" ", 1)[0] + "…"
+                out.append(
+                    f"- {meta.get('project_id', '?')} · {meta.get('source_path', '?')}"
+                    f" · §{meta.get('section', '?')}"
+                    f" · дата {meta.get('doc_date', '?')}\n  {body}"
+                )
+                if len(out) >= MAX_FRAGMENTS:
+                    break
+            return out
+        finally:
+            s1.close_memory(mem)
+            mem = None
+            s1.release_store()
 
 
 def stage1_fragments(query: str, working_dir: str | None, session_id: str | None = None) -> list[str]:
@@ -132,7 +160,10 @@ def stage1_fragments(query: str, working_dir: str | None, session_id: str | None
     targets: list[str] = []
     if ctx.get("project_id"):
         targets.append(ctx["project_id"])
-    if s1.global_scope(cfg) and general not in targets:
+        if s1.global_scope(cfg) and cfg.get("recall_include_general") and general not in targets:
+            targets.append(general)
+    elif s1.global_scope(cfg):
+        # No project was identified: only the shared bucket is eligible.
         targets.append(general)
     if not targets:
         return []
@@ -142,21 +173,25 @@ def stage1_fragments(query: str, working_dir: str | None, session_id: str | None
         if not got:
             log("stage1 store busy, fragments skipped")
             return []
-        mem = s1.build_memory(cfg, with_llm=False)
-        hits: list[tuple[str, dict]] = []
-        for project_id in targets:
-            try:
-                found = mem.search(
-                    query,
-                    top_k=per_project,
-                    filters={"agent_id": cfg.get("agent_id", "stage1-write"), "project_id": project_id},
-                )
-            except Exception as exc:
-                log(f"stage1 search for {project_id} failed: {type(exc).__name__}: {exc}")
-                continue
-            hits.extend((project_id, hit) for hit in found.get("results") or [])
         mem = None
-        s1.release_store()
+        hits: list[tuple[str, dict]] = []
+        try:
+            mem = s1.build_memory(cfg, with_llm=False)
+            for project_id in targets:
+                try:
+                    found = mem.search(
+                        query,
+                        top_k=per_project,
+                        filters={"agent_id": cfg.get("agent_id", "stage1-write"), "project_id": project_id},
+                    )
+                except Exception as exc:
+                    log(f"stage1 search for {project_id} failed: {type(exc).__name__}: {exc}")
+                    continue
+                hits.extend((project_id, hit) for hit in found.get("results") or [])
+        finally:
+            s1.close_memory(mem)
+            mem = None
+            s1.release_store()
     if not hits:
         return []
 
@@ -175,6 +210,12 @@ def stage1_fragments(query: str, working_dir: str | None, session_id: str | None
         is_general = label == general
         cls = s1.classify_fact(hit, info)
         if is_general:
+            if cls["state"] == "history":
+                continue
+            if not s1.general_fact_allowed(
+                cfg, meta, body, current_project=ctx.get("project_id")
+            ):
+                continue
             # The general bucket is not covered by any project's document.
             cls = {**cls, "state": "unconfirmed", "reason": "general_fact", "doc_statuses": {}}
         entries.append(
@@ -279,7 +320,9 @@ def main() -> int:
         log(f"stage1 search failed: {type(exc).__name__}: {exc}")
         parts = []
     try:
-        parts += fragments(query[:1000])
+        cfg, ctx = project_context(event.get("working_dir"), session_id)
+        project_id = ctx.get("project_id") if ctx and ctx.get("recall", True) else None
+        parts += fragments(query[:1000], project_id)
     except Exception as exc:
         log(f"search failed: {type(exc).__name__}: {exc}")
         degraded = f"{type(exc).__name__}: {exc}"

@@ -21,9 +21,9 @@ import time
 import uuid
 from pathlib import Path
 
-ROOT = Path("/projects/memory-pilot")
+ROOT = Path(os.environ.get("MEMORY_PILOT_ROOT", Path(__file__).resolve().parent.parent))
 SCRIPTS = ROOT / "scripts"
-VENV = ROOT / "venv" / "bin" / "python"
+VENV = Path(os.environ.get("MEMORY_PILOT_VENV", "/projects/memory-pilot/venv/bin/python"))
 BASE = ROOT / "stage1" / "selftest"
 CONV_ROOT = BASE / "conversations"
 CFG_PATH = BASE / "config.json"
@@ -36,6 +36,7 @@ AUTO_PROJECT = AUTO_ROOT / "auto-project"
 SCRATCH = BASE / "scratch" / "conversation-9f2c7a1b"
 
 os.environ["MEMORY_STAGE1_CONFIG"] = str(CFG_PATH)
+os.environ["MEMORY_M2_ROOT"] = str(BASE / "m2")
 sys.path.insert(0, str(SCRIPTS))
 
 RESULTS: list[tuple[str, bool, str]] = []
@@ -67,7 +68,12 @@ def write_config(store: Path | None = None, scope: str = "global") -> None:
             "project_id": "TEST-WRITE-01",
             "canonical_doc": str(DOC_PATH),
             "recall": True,
-        }
+        },
+        str(AUTO_PROJECT): {
+            "project_id": "auto-project",
+            "canonical_doc": str(AUTO_PROJECT / "Решения.md"),
+            "recall": True,
+        },
     }
     CFG_PATH.write_text(json.dumps(live, ensure_ascii=False, indent=1), encoding="utf-8")
 
@@ -451,7 +457,7 @@ AUTO_DOC = [
 
 
 def test_global_scope() -> None:
-    """Global mode: auto-detected project, general bucket, no false attribution."""
+    """Global mode: explicit project map, general bucket, no false attribution."""
     AUTO_PROJECT.mkdir(parents=True, exist_ok=True)
     (AUTO_PROJECT / "Решения.md").write_text("\n".join(AUTO_DOC), encoding="utf-8")
     SCRATCH.mkdir(parents=True, exist_ok=True)
@@ -470,7 +476,7 @@ def test_global_scope() -> None:
     auto = [r for r in facts if "K7" in (r.get("memory") or "")]
     auto_meta = (auto[0].get("metadata") or {}) if auto else {}
     check(
-        "T7a global: unlisted project directory is detected from the workspace",
+        "T7a global: explicitly mapped project directory keeps its project id",
         bool(auto)
         and auto_meta.get("project_id") == "auto-project"
         and auto_meta.get("scope") == "project",

@@ -10,16 +10,6 @@
  "max_batches_per_run": 3,
  "message_chars": 3000,
  "general_project_id": "general",
- "project_roots": [
-  "/projects"
- ],
- "ephemeral_roots": [
-  "/home/openhands/workspace",
-  "/home/openhands/.openhands",
-  "/workspace",
-  "/tmp",
-  "/var/tmp"
- ],
  "doc_candidates": [
   "Решения.md",
   "docs/Решения.md",
@@ -30,6 +20,16 @@
   "/projects/memory-pilot-test": {
    "project_id": "TEST-WRITE-01",
    "canonical_doc": "/projects/memory-pilot-test/Решения.md",
+   "recall": true
+  },
+  "/projects/openhands-agent": {
+   "project_id": "openhands-agent",
+   "canonical_doc": "/projects/openhands-agent/docs/Решения.md",
+   "recall": true
+  },
+  "/projects/video-studio": {
+   "project_id": "video-studio",
+   "canonical_doc": "/projects/video-studio/Решения.md",
    "recall": true
   }
  },
@@ -42,5 +42,6 @@
  "dedup_similarity": 0.75,
  "contradiction_similarity": 0.75,
  "health_max_pending_events": 40,
- "health_max_store_mb": 50
+ "health_max_store_mb": 50,
+ "recall_include_general": false
 }

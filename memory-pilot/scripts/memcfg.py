@@ -17,9 +17,9 @@ from mem0.embeddings.configs import EmbedderConfig  # noqa: E402
 from mem0.llms.configs import LlmConfig  # noqa: E402
 from mem0.vector_stores.configs import VectorStoreConfig  # noqa: E402
 
-ROOT = Path("/projects/memory-pilot")
+ROOT = Path(os.environ.get("MEMORY_M2_ROOT", "/projects/memory-pilot"))
 STORE = ROOT / "store"
-COLLECTION = "m2_memories"
+COLLECTION = os.environ.get("MEMORY_M2_COLLECTION", "m2_memories")
 EMBED_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 EMBED_DIMS = 384
 
