@@ -28,6 +28,7 @@ def collection_stats(cfg: dict) -> dict:
     with s1.store_lock(store, wait=3.0) as got:
         if not got:
             return {"ok": False, "reason": "store_busy"}
+        mem = None
         try:
             mem = s1.build_memory(cfg, with_llm=False)
             client = mem.vector_store.client
@@ -44,6 +45,7 @@ def collection_stats(cfg: dict) -> dict:
         except Exception as exc:
             return {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
         finally:
+            s1.close_memory(mem)
             s1.release_store()
     return {
         "ok": True,

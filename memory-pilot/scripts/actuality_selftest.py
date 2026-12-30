@@ -18,16 +18,17 @@ import time
 import uuid
 from pathlib import Path
 
-VENV = Path("/projects/memory-pilot/venv/bin/python")
+VENV = Path(os.environ.get("MEMORY_PILOT_VENV", "/projects/memory-pilot/venv/bin/python"))
 SCRIPTS = Path(__file__).resolve().parent
-ROOT = Path("/projects/memory-pilot/stage1/selftest-actuality")
+MEMORY_PILOT = SCRIPTS.parent
+ROOT = Path(os.environ.get("MEMORY_ACTUALITY_ROOT", str(MEMORY_PILOT / "stage1" / "selftest-actuality")))
 STAGE1 = ROOT / "stage1"
 CFG_PATH = STAGE1 / "config.json"
 STORE = STAGE1 / "store"
 DOC_PATH = ROOT / "Решения.md"
 CONV_ROOT = ROOT / "conversations"
 PROJECT_DIR = ROOT / "projects" / "act-test"
-LIVE_MODELS = Path("/projects/memory-pilot/store/models")
+LIVE_MODELS = Path(os.environ.get("FASTEMBED_CACHE_PATH", "/projects/memory-pilot/store/models"))
 AGENT_ID = "actuality-selftest"
 COLLECTION = "actuality_memories"
 CONV_ID = "11111111-2222-3333-4444-555555555555"
@@ -46,6 +47,7 @@ def env() -> dict:
         "MEMORY_STAGE1_ROOT": str(ROOT),
         "MEMORY_STAGE1_CONFIG": str(CFG_PATH),
         "FASTEMBED_CACHE_PATH": str(LIVE_MODELS),
+        "MEMORY_M2_ROOT": str(ROOT / "m2"),
     }
 
 
@@ -55,7 +57,7 @@ def setup() -> None:
     for path in (STAGE1, STORE, CONV_ROOT, PROJECT_DIR, STAGE1 / "queue", STAGE1 / "state"):
         path.mkdir(parents=True, exist_ok=True)
 
-    live = json.loads((Path("/projects/memory-pilot/stage1/config.json")).read_text(encoding="utf-8"))
+    live = json.loads((MEMORY_PILOT / "stage1" / "config.json").read_text(encoding="utf-8"))
     live.update(
         {
             "store": str(STORE),
@@ -185,6 +187,7 @@ def write_facts() -> None:
         },
         infer=False,
     )
+    s1.close_memory(mem)
     mem = None
     s1.release_store()
 
@@ -361,6 +364,7 @@ def test_conflict_and_dedup(context: str) -> None:
 def test_no_deletion(before: int) -> None:
     mem = s1.build_memory(s1.load_config(), with_llm=False)
     after = mem.vector_store.client.count(COLLECTION, exact=True).count
+    s1.close_memory(mem)
     mem = None
     s1.release_store()
     check("T5 no deletion: recall did not change the store", after == before, f"{before} -> {after}")
@@ -419,6 +423,7 @@ def main() -> int:
 
     mem = s1.build_memory(s1.load_config(), with_llm=False)
     before = mem.vector_store.client.count(COLLECTION, exact=True).count
+    s1.close_memory(mem)
     mem = None
     s1.release_store()
     check("T0 setup: all test facts written", before == len(FACTS) + 1, f"count={before}")

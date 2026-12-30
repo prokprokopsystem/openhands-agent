@@ -17,6 +17,7 @@ trimmed, the retry finds the batch in the store and skips the duplicate write.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import sys
@@ -49,7 +50,9 @@ def spec_for(cfg: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
     document that appeared since capture is picked up, and a deleted one stops
     confirming decisions.
     """
-    project_id = record.get("project_id") or s1.general_id(cfg)
+    general = s1.general_id(cfg)
+    project_id = general
+    project_path = None
     path_text = record.get("project_path")
     doc = None
     if path_text:
@@ -60,13 +63,20 @@ def spec_for(cfg: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
         if path is not None and path.is_dir():
             spec = s1.explicit_spec(cfg, path)
             if spec is not None:
-                project_id = spec.get("project_id") or project_id
-            doc = (spec or {}).get("canonical_doc") or s1.find_doc(cfg, path)
+                project_id = spec.get("project_id") or general
+                project_path = str(path)
+                doc = spec.get("canonical_doc") or s1.find_doc(cfg, path)
+    if project_path is None:
+        for spec in (cfg.get("projects") or {}).values():
+            if str(spec.get("project_id") or "") == str(record.get("project_id") or ""):
+                project_id = record["project_id"]
+                doc = spec.get("canonical_doc")
+                break
     return {
         "project_id": project_id,
-        "project_path": path_text,
+        "project_path": project_path,
         "canonical_doc": doc,
-        "general": not path_text,
+        "general": project_path is None,
     }
 
 
@@ -78,23 +88,82 @@ def instructions_for(cfg: dict[str, Any], spec: dict[str, Any]) -> str:
         suffix = f" Указывай проект «{spec['project_id']}» в каждом факте."
     else:
         scope_line = "проект не определён — это общий разговор агента"
-        suffix = " Не приписывай факты проекту, если он не назван в диалоге."
-    return (
+        template = template.replace(
+            "а также незавершённые задачи",
+            "а также долговременные предпочтения и знания",
+        )
+        suffix = (
+            " Не приписывай факты проекту, если он не назван в диалоге. "
+            "В общем слое НЕ сохраняй оперативные поручения, задания пользователя, "
+            "просьбы выполнить работу и открытые задачи; сохраняй только "
+            "долговременные знания, ограничения, настройки, предпочтения и исправления."
+        )
+    rendered = (
         template.replace("{{scope_line}}", scope_line)
         .replace("{{project_suffix}}", suffix)
         .replace("{{project_id}}", str(spec["project_id"]))
         .replace("{{date}}", time.strftime("%Y-%m-%d"))
     )
+    if "{{project_suffix}}" not in template:
+        rendered = rendered.rstrip() + suffix
+    return rendered
 
 
-def memory_for(cfg: dict[str, Any], spec: dict[str, Any], cache: dict[str, Any]):
-    """One Memory per project: custom_instructions needs the project name/date."""
-    key = spec["project_id"]
-    if key in cache:
-        return cache[key]
-    scoped = dict(cfg)
-    scoped["custom_instructions"] = instructions_for(cfg, spec)
-    cache[key] = s1.build_memory(scoped, with_llm=True)
+@contextlib.contextmanager
+def general_extraction_filter(mem, spec: dict[str, Any]):
+    """Drop operational task assignments from a general-layer extraction response.
+
+    Filtering happens before Mem0 persists extracted records, so no temporary
+    assignment enters the general layer and no existing record is deleted. A
+    response that cannot be verified is rejected with ExtractionIncomplete;
+    the existing hook retry path keeps the queue intact for the next attempt.
+    """
+    if not spec.get("general"):
+        yield
+        return
+    original = mem.llm.generate_response
+
+    def rejected(reason: str):
+        raise s1.ExtractionIncomplete(f"general extraction rejected: {reason}")
+
+    def filtered(*args: Any, **kwargs: Any):
+        raw = original(*args, **kwargs)
+        try:
+            if not isinstance(raw, str):
+                rejected("response is not a string")
+            try:
+                data = json.loads(raw)
+            except Exception as exc:
+                rejected(f"response is not valid JSON ({type(exc).__name__})")
+            if not isinstance(data, dict) or not isinstance(data.get("memory"), list):
+                rejected("response has unexpected structure")
+            kept = []
+            for item in data["memory"]:
+                if not isinstance(item, dict) or not isinstance(item.get("text"), str):
+                    rejected("response has unexpected memory item")
+                if not s1.is_operational_assignment(item["text"]):
+                    kept.append(item)
+            data["memory"] = kept
+            return json.dumps(data, ensure_ascii=False)
+        except s1.ExtractionIncomplete:
+            raise
+        except Exception as exc:
+            raise s1.ExtractionIncomplete(
+                f"general extraction check failed ({type(exc).__name__})"
+            ) from exc
+
+    mem.llm.generate_response = filtered
+    try:
+        yield
+    finally:
+        mem.llm.generate_response = original
+
+
+def memory_for(cfg: dict[str, Any], cache: dict[str, Any]):
+    """One Memory per hook process: a second embedded Qdrant client cannot open."""
+    key = "__memory__"
+    if key not in cache:
+        cache[key] = s1.build_memory(cfg, with_llm=True)
     return cache[key]
 
 
@@ -157,7 +226,7 @@ def process_conversation(conv_hex: str, cfg: dict[str, Any], cache: dict[str, An
         outcome.update(records=len(batch), batch_id=batch_id, project_id=spec["project_id"])
 
         try:
-            mem = memory_for(cfg, spec, cache)
+            mem = memory_for(cfg, cache)
             already = mem.get_all(
                 filters={"agent_id": agent_id, "batch_id": batch_id}, top_k=5
             ).get("results") or []
@@ -165,12 +234,14 @@ def process_conversation(conv_hex: str, cfg: dict[str, Any], cache: dict[str, An
                 outcome["status"] = "already_written"
                 written = already
             else:
-                written = mem.add(
-                    batch_messages(batch),
-                    agent_id=agent_id,
-                    metadata=metadata,
-                    infer=True,
-                )
+                with general_extraction_filter(mem, spec):
+                    written = mem.add(
+                        batch_messages(batch),
+                        agent_id=agent_id,
+                        metadata=metadata,
+                        infer=True,
+                        prompt=instructions_for(cfg, spec),
+                    )
                 outcome["status"] = "written"
         except Exception as exc:
             reason = s1.extraction_failure(exc)
@@ -267,31 +338,33 @@ def main() -> int:
                 s1.log(HOOK, "store busy for 60s, queue kept for the next event")
                 real_stdout.close()
                 return 0
-            done = 0
-            for conv_hex in targets:
-                if done >= max_batches:
-                    break
-                try:
-                    outcome = process_conversation(conv_hex, cfg, cache)
-                except Exception as exc:
-                    s1.log(HOOK, f"{conv_hex}: unexpected: {type(exc).__name__}: {exc}")
-                    continue
-                if outcome.get("status") in ("written", "already_written"):
-                    done += 1
-            health = s1.last_fact_write(cfg)
-            s1.log(
-                HOOK,
-                "health: last automatic fact write {at} ({age} days ago){warn}".format(
-                    at=health["last_fact_at"] or "never",
-                    age=health["age_days"] if health["age_days"] is not None else "?",
-                    warn=(
-                        f", STALE (limit {health['max_age_days']:g} days)"
-                        if health["stale"]
-                        else ""
+            try:
+                done = 0
+                for conv_hex in targets:
+                    if done >= max_batches:
+                        break
+                    try:
+                        outcome = process_conversation(conv_hex, cfg, cache)
+                    except Exception as exc:
+                        s1.log(HOOK, f"{conv_hex}: unexpected: {type(exc).__name__}: {exc}")
+                        continue
+                    if outcome.get("status") in ("written", "already_written"):
+                        done += 1
+                health = s1.last_fact_write(cfg)
+                s1.log(
+                    HOOK,
+                    "health: last automatic fact write {at} ({age} days ago){warn}".format(
+                        at=health["last_fact_at"] or "never",
+                        age=health["age_days"] if health["age_days"] is not None else "?",
+                        warn=(
+                            f", STALE (limit {health['max_age_days']:g} days)"
+                            if health["stale"]
+                            else ""
+                        ),
                     ),
-                ),
-            )
-            s1.release_store(cache)
+                )
+            finally:
+                s1.release_store(cache)
     except Exception as exc:
         s1.log(HOOK, f"fatal: {type(exc).__name__}: {exc}")
     finally:
