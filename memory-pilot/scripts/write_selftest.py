@@ -58,6 +58,7 @@ def write_config(store: Path | None = None, scope: str = "global") -> None:
             "store": str(store or BASE / "store"),
             "collection": "selftest_memories",
             "agent_id": "selftest-write",
+            "max_paid_attempts_per_utc_day": 1000,
             "conversations_root": str(CONV_ROOT),
             "project_roots": [str(AUTO_ROOT)],
             "ephemeral_roots": [str(BASE / "scratch"), "/tmp", "/home/openhands/workspace"],

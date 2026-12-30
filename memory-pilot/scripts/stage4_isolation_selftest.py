@@ -60,6 +60,7 @@ def setup() -> dict:
         "store": str(store),
         "collection": COLLECTION,
         "agent_id": AGENT_ID,
+        "max_paid_attempts_per_utc_day": 1000,
         "general_project_id": "general",
         "projects": {
             "/projects/openhands-agent": {"project_id": "openhands-agent", "recall": True},

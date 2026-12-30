@@ -20,6 +20,7 @@ import argparse
 import contextlib
 import hashlib
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -167,6 +168,78 @@ def memory_for(cfg: dict[str, Any], cache: dict[str, Any]):
     return cache[key]
 
 
+def daily_limit_path() -> Path:
+    return s1.BASE / "daily_limit.json"
+
+
+def utc_day() -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime())
+
+
+def reserve_daily_attempt(
+    cfg: dict[str, Any],
+    conv_hex: str,
+    batch_id: str,
+) -> bool:
+    """Atomically reserve the paid extraction attempt for the current UTC day.
+
+    Caller holds the inter-process store_lock() for the whole hook run. A
+    missing file is a fresh install; a malformed or unreadable file refuses the
+    paid call instead of resetting the counter. A reservation is written before
+    ``mem.add(infer=True)`` and is never returned when the LLM fails.
+    """
+    try:
+        limit = int(cfg.get("max_paid_attempts_per_utc_day", 1))
+    except Exception:
+        s1.log(HOOK, "daily limit config invalid, paid write refused")
+        return False
+    if limit <= 0:
+        s1.log(HOOK, "daily limit disabled (0), paid write refused")
+        return False
+
+    path = daily_limit_path()
+    today = utc_day()
+    attempts = 0
+    if path.exists():
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(state, dict):
+                raise ValueError("state is not an object")
+            day = state.get("day")
+            attempts = state.get("attempts")
+            if not isinstance(day, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+                raise ValueError("day is invalid")
+            if not isinstance(attempts, int) or isinstance(attempts, bool) or attempts < 0:
+                raise ValueError("attempts is invalid")
+        except Exception as exc:
+            s1.log(HOOK, f"daily limit state unreadable/corrupt, paid write refused: {type(exc).__name__}: {exc}")
+            return False
+        if day > today:
+            s1.log(HOOK, f"daily limit day {day} is in the future of {today}, paid write refused")
+            return False
+        if day == today and attempts >= limit:
+            s1.log(HOOK, f"daily limit reached for {today}: {attempts}/{limit}, queue kept")
+            return False
+        if day < today:
+            attempts = 0
+
+    new_state = {
+        "schema": 1,
+        "day": today,
+        "attempts": attempts + 1,
+        "limit": limit,
+        "last_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "last_conversation": conv_hex,
+        "last_batch_id": batch_id,
+    }
+    try:
+        s1._atomic_write(path, json.dumps(new_state, ensure_ascii=False, indent=1) + "\n")
+    except Exception as exc:
+        s1.log(HOOK, f"daily limit reservation failed, paid write refused: {type(exc).__name__}: {exc}")
+        return False
+    return True
+
+
 def mark_doc(info: dict[str, Any], mem, results: list[dict[str, Any]]) -> dict[str, int]:
     stats = {"marked": 0, "confirmed": 0}
     for fact in results:
@@ -234,6 +307,10 @@ def process_conversation(conv_hex: str, cfg: dict[str, Any], cache: dict[str, An
                 outcome["status"] = "already_written"
                 written = already
             else:
+                if not reserve_daily_attempt(cfg, conv_hex, batch_id):
+                    outcome["status"] = "daily_limit"
+                    s1.log(HOOK, f"{conv_hex}: batch {batch_id} not processed, queue kept")
+                    return outcome
                 with general_extraction_filter(mem, spec):
                     written = mem.add(
                         batch_messages(batch),

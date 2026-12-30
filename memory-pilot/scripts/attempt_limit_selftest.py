@@ -43,6 +43,7 @@ def setup_case(max_batches: int, statuses: list[str]) -> tuple[int, list[str], b
         "store": str(TEMP / "store"),
         "agent_id": "attempt-selftest",
         "max_batches_per_run": max_batches,
+        "max_paid_attempts_per_utc_day": 1000,
         "projects": {},
     }
     (stage1 / "config.json").write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
