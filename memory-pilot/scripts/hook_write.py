@@ -339,17 +339,16 @@ def main() -> int:
                 real_stdout.close()
                 return 0
             try:
-                done = 0
+                attempts = 0
                 for conv_hex in targets:
-                    if done >= max_batches:
+                    if attempts >= max_batches:
                         break
+                    attempts += 1
                     try:
-                        outcome = process_conversation(conv_hex, cfg, cache)
+                        process_conversation(conv_hex, cfg, cache)
                     except Exception as exc:
                         s1.log(HOOK, f"{conv_hex}: unexpected: {type(exc).__name__}: {exc}")
                         continue
-                    if outcome.get("status") in ("written", "already_written"):
-                        done += 1
                 health = s1.last_fact_write(cfg)
                 s1.log(
                     HOOK,
