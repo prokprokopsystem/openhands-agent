@@ -324,7 +324,7 @@ def main() -> int:
         parts = []
     try:
         cfg, ctx = project_context(event.get("working_dir"), session_id)
-        assignment = assignment_fragment((ctx or {}).get("project_path"))
+        assignment = assignment_fragment((ctx or {}).get("project_path"), query)
         project_id = ctx.get("project_id") if ctx and ctx.get("recall", True) else None
         parts += fragments(query[:1000], project_id)
     except Exception as exc:

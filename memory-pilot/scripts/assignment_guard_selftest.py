@@ -42,6 +42,7 @@ def main() -> int:
         )
         check("G2 assignment overrides old memory", "старые задания из долговременной памяти" in got)
         check("G3 switch requires owner command", "только по новой явной команде владельца" in got)
+        check("G4 owner message has priority", "Последнее сообщение владельца выше важнее" in got)
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
@@ -49,7 +50,7 @@ def main() -> int:
     try:
         got = assignment_fragment(str(root))
         check(
-            "G4 completed assignment is not resumed",
+            "G5 completed assignment is not resumed",
             "статус: завершено" in got and "не возобновлять" in got,
         )
     finally:
@@ -57,7 +58,7 @@ def main() -> int:
 
     root = project_with(None)
     try:
-        check("G5 missing assignment file is harmless", assignment_fragment(str(root)) == "")
+        check("G6 missing assignment file is harmless", assignment_fragment(str(root)) == "")
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
@@ -68,7 +69,7 @@ def main() -> int:
         target = root / "Работа" / "Сейчас.md"
         target.unlink()
         target.symlink_to(outside)
-        check("G6 symlink outside project is rejected", assignment_fragment(str(root)) == "")
+        check("G7 symlink outside project is rejected", assignment_fragment(str(root)) == "")
     finally:
         shutil.rmtree(root, ignore_errors=True)
         outside.unlink(missing_ok=True)
@@ -76,7 +77,7 @@ def main() -> int:
     root = project_with("Статус — выполняется.\n" + "А" * 5000)
     try:
         got = assignment_fragment(str(root))
-        check("G7 assignment context is bounded", len(got) < 1900 and "…" in got, str(len(got)))
+        check("G8 assignment context is bounded", len(got) < 1900 and "…" in got, str(len(got)))
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
@@ -127,12 +128,35 @@ def main() -> int:
         out = json.loads(proc.stdout) if proc.stdout.strip() else {}
         ctx = out.get("additionalContext", "")
         check(
-            "G8 hook emits assignment without memory hits",
+            "G9 hook emits assignment without memory hits",
             proc.returncode == 0 and "статус: выполняется" in ctx and "Текущий фильм" in ctx,
             f"rc={proc.returncode} bytes={len(ctx)}",
         )
     finally:
         shutil.rmtree(temp, ignore_errors=True)
+
+    root = project_with("# Текущее поручение\n\nСтатус — выполняется.\n\nСтарый фильм.\n")
+    try:
+        got = assignment_fragment(str(root), "Новое поручение: переключись на другой фильм")
+        check("G10 explicit new owner order suppresses stale file", got == "")
+        got_keep = assignment_fragment(str(root), "Продолжить текущее поручение")
+        check("G11 continuation keeps assignment context", "Старый фильм" in got_keep)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+    left = project_with("Статус — выполняется.\n\nЛевый проект.\n")
+    right = project_with("Статус — выполняется.\n\nПравый проект.\n")
+    try:
+        got_left = assignment_fragment(str(left))
+        got_right = assignment_fragment(str(right))
+        check(
+            "G12 independent projects do not mix assignments",
+            "Левый проект" in got_left and "Правый проект" not in got_left
+            and "Правый проект" in got_right and "Левый проект" not in got_right,
+        )
+    finally:
+        shutil.rmtree(left, ignore_errors=True)
+        shutil.rmtree(right, ignore_errors=True)
 
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     print(f"{passed}/{len(RESULTS)} checks passed")
