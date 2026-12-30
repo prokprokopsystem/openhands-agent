@@ -17,6 +17,8 @@ from pathlib import Path
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 
+from assignment_context import assignment_fragment  # noqa: E402
+
 LOG = SCRIPTS.parent / "logs" / "hook_recall.log"
 # Ingest-time owner of the records (see scripts/ingest.py).
 AGENT_ID = "m2-pilot"
@@ -314,6 +316,7 @@ def main() -> int:
 
     started = time.time()
     degraded: str | None = None
+    assignment = ""
     try:
         parts = stage1_fragments(query[:1000], event.get("working_dir"), session_id)
     except Exception as exc:
@@ -321,6 +324,7 @@ def main() -> int:
         parts = []
     try:
         cfg, ctx = project_context(event.get("working_dir"), session_id)
+        assignment = assignment_fragment((ctx or {}).get("project_path"))
         project_id = ctx.get("project_id") if ctx and ctx.get("recall", True) else None
         parts += fragments(query[:1000], project_id)
     except Exception as exc:
@@ -328,7 +332,7 @@ def main() -> int:
         degraded = f"{type(exc).__name__}: {exc}"
     elapsed = time.time() - started
 
-    if not parts:
+    if not parts and not assignment:
         if degraded:
             degraded_notice(session_id, degraded)
         else:
@@ -350,18 +354,19 @@ def main() -> int:
         if len(render(kept + [part])) > TOTAL_CHARS:
             break
         kept.append(part)
-    if not kept:
-        return 0
 
-    text = render(kept)
-    if degraded:
-        # Corpus search failed but stage-1 facts are usable: say so instead of
-        # presenting a partial selection as the whole memory.
-        text += (
-            "\n[Часть памяти недоступна (поиск по корпусу не выполнен): "
-            f"{degraded[:120]} — подборка неполная.]"
-        )
-    log(f"{len(kept)} hits ({elapsed:.2f}s): {query[:60]!r}")
+    text = assignment
+    if kept:
+        memory_text = render(kept)
+        if degraded:
+            # Corpus search failed but stage-1 facts are usable: say so instead of
+            # presenting a partial selection as the whole memory.
+            memory_text += (
+                "\n[Часть памяти недоступна (поиск по корпусу не выполнен): "
+                f"{degraded[:120]} — подборка неполная.]"
+            )
+        text = f"{assignment}\n\n{memory_text}" if assignment else memory_text
+    log(f"{len(kept)} hits, assignment={bool(assignment)} ({elapsed:.2f}s): {query[:60]!r}")
     emit(text)
     return 0
 
