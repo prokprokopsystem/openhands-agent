@@ -17,6 +17,7 @@ trimmed, the retry finds the batch in the store and skips the duplicate write.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import sys
@@ -87,13 +88,65 @@ def instructions_for(cfg: dict[str, Any], spec: dict[str, Any]) -> str:
         suffix = f" Указывай проект «{spec['project_id']}» в каждом факте."
     else:
         scope_line = "проект не определён — это общий разговор агента"
-        suffix = " Не приписывай факты проекту, если он не назван в диалоге."
-    return (
+        template = template.replace(
+            "а также незавершённые задачи",
+            "а также долговременные предпочтения и знания",
+        )
+        suffix = (
+            " Не приписывай факты проекту, если он не назван в диалоге. "
+            "В общем слое НЕ сохраняй оперативные поручения, задания пользователя, "
+            "просьбы выполнить работу и открытые задачи; сохраняй только "
+            "долговременные знания, ограничения, настройки, предпочтения и исправления."
+        )
+    rendered = (
         template.replace("{{scope_line}}", scope_line)
         .replace("{{project_suffix}}", suffix)
         .replace("{{project_id}}", str(spec["project_id"]))
         .replace("{{date}}", time.strftime("%Y-%m-%d"))
     )
+    if "{{project_suffix}}" not in template:
+        rendered = rendered.rstrip() + suffix
+    return rendered
+
+
+@contextlib.contextmanager
+def general_extraction_filter(mem, spec: dict[str, Any]):
+    """Drop operational task assignments from a general-layer extraction response.
+
+    Filtering happens before Mem0 persists extracted records, so no temporary
+    assignment enters the general layer and no existing record is deleted.
+    """
+    if not spec.get("general"):
+        yield
+        return
+    original = mem.llm.generate_response
+
+    def filtered(*args: Any, **kwargs: Any):
+        raw = original(*args, **kwargs)
+        if not isinstance(raw, str):
+            return raw
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return raw
+        if not isinstance(data, dict) or not isinstance(data.get("memory"), list):
+            return raw
+        kept = []
+        for item in data["memory"]:
+            if not isinstance(item, dict):
+                continue
+            text = item.get("text")
+            if isinstance(text, str) and s1.is_operational_assignment(text):
+                continue
+            kept.append(item)
+        data["memory"] = kept
+        return json.dumps(data, ensure_ascii=False)
+
+    mem.llm.generate_response = filtered
+    try:
+        yield
+    finally:
+        mem.llm.generate_response = original
 
 
 def memory_for(cfg: dict[str, Any], cache: dict[str, Any]):
@@ -171,13 +224,14 @@ def process_conversation(conv_hex: str, cfg: dict[str, Any], cache: dict[str, An
                 outcome["status"] = "already_written"
                 written = already
             else:
-                written = mem.add(
-                    batch_messages(batch),
-                    agent_id=agent_id,
-                    metadata=metadata,
-                    infer=True,
-                    prompt=instructions_for(cfg, spec),
-                )
+                with general_extraction_filter(mem, spec):
+                    written = mem.add(
+                        batch_messages(batch),
+                        agent_id=agent_id,
+                        metadata=metadata,
+                        infer=True,
+                        prompt=instructions_for(cfg, spec),
+                    )
                 outcome["status"] = "written"
         except Exception as exc:
             reason = s1.extraction_failure(exc)

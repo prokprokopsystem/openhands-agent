@@ -551,6 +551,30 @@ def release_store(cache: dict[str, Any] | None = None) -> None:
     gc.collect()
 
 
+OPERATIONAL_TASK_RE = re.compile(
+    r"(?i)(?:"
+    r"^\s*(?:открытая|незаверш[её]нная|текущая)\s+задача\b"
+    r"|^\s*(?:оперативное|текущее|новое|старое)\s+поручение\b"
+    r"|^\s*поручение(?:\s+(?:пользователя|владельца))?\s*(?:[:\-—]|$)"
+    r"|\b(?:открытая|незаверш[её]нная|текущая)\s+задача\b"
+    r"|\b(?:оперативное|текущее|новое|старое)\s+поручение\b"
+    r"|\bпоручени[ея]\s+(?:пользователя|владельца|действует|активно)\b"
+    r"|\b(?:пользователь|владелец)\s+(?:поручил|дал\s+(?:задание|поручение)|поставил\s+задачу|попросил\s+(?:сделать|подготовить|смонтировать|проверить))\b"
+    r"|\b(?:что\s+нужно\s+сделать|следующее\s+действие)\b"
+    r")"
+)
+
+
+def is_operational_assignment(text: str) -> bool:
+    """Conservative detector for temporary task assignments in the general layer.
+
+    It only catches explicit task/assignment wording, so durable facts such as
+    limitations, settings, preferences and corrections remain storable. Existing
+    records are never touched by this classifier.
+    """
+    return bool(OPERATIONAL_TASK_RE.search(text or ""))
+
+
 def general_fact_allowed(
     cfg: dict[str, Any],
     meta: dict[str, Any],

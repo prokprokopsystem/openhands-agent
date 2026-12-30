@@ -37,6 +37,7 @@ SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 
 import stage1_common as s1  # noqa: E402
+import hook_write  # noqa: E402
 
 COLLECTION = "stage4_selftest_memories"
 AGENT_ID = "stage4-selftest"
@@ -242,6 +243,100 @@ def test_d(cfg: dict) -> None:
         s1.close_memory(mem)
 
 
+def test_e(cfg: dict) -> None:
+    """General layer: unknown Canvas workspace never stores operational assignments."""
+    mem = None
+    try:
+        canvas = "/home/openhands/workspace/project/0648be53aed445569956836d488008ef"
+        cfg_e = {
+            **cfg,
+            "collection": "stage4_selftest_general_memories",
+            "custom_instructions": "Правила: сохраняй решения, ограничения, настройки, а также незавершённые задачи.",
+        }
+        ctx = s1.resolve_context(cfg_e, working_dir=canvas)
+        spec = hook_write.spec_for(cfg_e, {"project_id": "general", "project_path": canvas})
+        check(
+            "E1 unknown Canvas workspace maps to general, not a guessed project",
+            ctx.get("project_id") is None
+            and spec.get("project_id") == "general"
+            and spec.get("project_path") is None
+            and spec.get("general") is True,
+            f"ctx={ctx.get('project_id')!r} spec={spec.get('project_id')!r}/{spec.get('project_path')!r}",
+        )
+
+        prompt = hook_write.instructions_for(cfg_e, spec)
+        check(
+            "E2 general extraction prompt excludes operational assignments",
+            "НЕ сохраняй оперативные поручения" in prompt
+            and "незавершённые задачи" not in prompt,
+            prompt[-260:],
+        )
+
+        mem = build(cfg_e)
+
+        def stub(*args, **kwargs):
+            return json.dumps(
+                {
+                    "memory": [
+                        {
+                            "id": "0",
+                            "text": "Открытая задача (2026-12-30, проект video-studio): пользователь поручил смонтировать ролик.",
+                            "attributed_to": "user",
+                        },
+                        {
+                            "id": "1",
+                            "text": "Ограничение: рабочий каталог /tmp не сохраняется после пересоздания контейнера.",
+                            "attributed_to": "user",
+                        },
+                        {
+                            "id": "2",
+                            "text": "Пользователь попросил подготовить контактный лист к пятнице.",
+                            "attributed_to": "user",
+                        },
+                    ]
+                },
+                ensure_ascii=False,
+            )
+
+        mem.llm.generate_response = stub
+        conv = "stage4-general-unknown-canvas"
+        s1.QUEUE_DIR.mkdir(parents=True, exist_ok=True)
+        record = {
+            "conversation_id": conv,
+            "event_index": 1,
+            "event_id": "stage4-e-1",
+            "role": "user",
+            "ts": "2026-12-30T12:00:00",
+            "text": "Пользователь поручил смонтировать ролик и сообщил ограничение про /tmp.",
+            "project_id": "general",
+        }
+        (s1.QUEUE_DIR / f"{conv}.jsonl").write_text(
+            json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        outcome = hook_write.process_conversation(conv, cfg_e, {"__memory__": mem})
+        facts = mem.get_all(
+            filters={"agent_id": cfg_e["agent_id"], "project_id": "general"}, top_k=20
+        ).get("results") or []
+        texts = [str(f.get("memory") or "") for f in facts]
+        operational = [t for t in texts if s1.is_operational_assignment(t)]
+        durable = [t for t in texts if "/tmp" in t]
+        check(
+            "E3 operational assignments are not stored, durable knowledge remains",
+            outcome.get("status") == "written"
+            and not operational
+            and bool(durable),
+            f"status={outcome.get('status')} facts={len(texts)} operational={operational} durable={len(durable)}",
+        )
+        check(
+            "E4 response filter is removed after the general add",
+            mem.llm.generate_response is stub,
+        )
+    except Exception as exc:
+        check("E test completes", False, f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}")
+    finally:
+        s1.close_memory(mem)
+
+
 def main() -> int:
     cfg = setup()
     print(f"root: {ROOT}\nmodels: {MODELS}")
@@ -249,6 +344,7 @@ def main() -> int:
     test_b(cfg)
     test_c(cfg)
     test_d(cfg)
+    test_e(cfg)
     failed = [n for n, ok, _ in RESULTS if not ok]
     print(f"{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed")
     if failed:
